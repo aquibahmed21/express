@@ -106,3 +106,21 @@ expense/<mobile>/expense-YYYY-MM-DD.db      one file per day (a newer upload the
 | `GET /expense/backups/:name` | Bearer | the `.db` file |
 
 Tokens last 30 days and only work for `/expense`. Optional env: `EXPENSE_JWT_SECRET`.
+
+## Push notifications (`modules/push.js`)
+
+Closed Android phones are woken with Firebase Cloud Messaging (HTTP v1). No new npm dependencies: the service account JWT is signed with `node:crypto`.
+
+- **Key file:** `FCM_SERVICE_ACCOUNT_FILE`, or `<DATA_DIR>/voip/fcm-service-account.json` by default. Keep it out of git and out of shared folders. Without it pushes are disabled, and the server logs that once.
+- **Tokens:** each device sends its FCM token with its signaling join (`clientData.fcmToken`). Tokens are kept in `<DATA_DIR>/voip/push-tokens.json`. FCM reports an invalid token and it is removed.
+- **When a push is sent:** a message is published to `inbox-<room>-<deviceId>` and that inbox has no connected socket. Only `call-invite` (call), `live-started` / ring `live-viewer-added` (live) and `direct-message` (message) are pushed.
+- **Payload** (data only; the Android app builds the notification from it):
+
+| `type` | Data fields |
+|---|---|
+| `call` | `kind: 'incoming-call'`, `callId`, `callerId`, `callerName`, `callType` (`audio`, `video` or `group`), `roomName` |
+| `live` | `kind: 'incoming-call'`, `callId` (stream id), `callerId`, `callerName`, `callType: 'live'` |
+| `message` | `kind: 'chat-message'`, `senderId`, `senderName`, `text`, `roomId`, `roomName`, `timestamp` |
+
+- Calls are de-duplicated per device for 30 seconds, because a ringing caller resends its invite every few seconds.
+- **Data location:** `DATA_DIR` is the parent of `FAMILY_DIR`, so `voip/` survives server updates. The VPS Host app keeps the key file there.
