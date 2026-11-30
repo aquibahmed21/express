@@ -150,7 +150,10 @@ function notify(deviceId, envelope) {
       type: 'call', tag: `call-${envelope.callId || envelope.messageId}`,
       title: kind === 'group' ? `${from} invited you to a group call` : `${from} is calling`,
       body: media === 'video' ? 'Video call' : 'Audio call',
-      data: JSON.stringify({ callId: envelope.callId, media }),
+      data: JSON.stringify({
+        kind: 'incoming-call', callId: envelope.callId, callerId: envelope.senderId, callerName: from,
+        callType: kind === 'group' ? 'group' : media, roomName: 'voip', at: Date.now(),
+      }),
     };
   } else if (envelope.messageType === 'live-started' || (envelope.messageType === 'live-viewer-added' && envelope.payload?.ring)) {
     const key = `${deviceId}:live:${envelope.payload?.streamId || envelope.messageId}`;
@@ -158,14 +161,20 @@ function notify(deviceId, envelope) {
     data = {
       type: 'live', tag: `live-${envelope.payload?.streamId || envelope.messageId}`,
       title: `${from} is live`, body: envelope.payload?.title || 'Live stream',
-      data: JSON.stringify({ streamId: envelope.payload?.streamId }),
+      data: JSON.stringify({
+        kind: 'incoming-call', callId: envelope.payload?.streamId, callerId: envelope.senderId, callerName: from,
+        callType: 'live', roomName: 'voip', at: Date.now(),
+      }),
     };
   } else if (envelope.messageType === 'direct-message') {
     const text = String(envelope.payload?.text || '').replace(/\s+/g, ' ').trim();
     data = {
       type: 'message', tag: `dm-${envelope.senderId}`,
       title: from, body: text.length > 120 ? `${text.slice(0, 117)}…` : text || 'New message',
-      data: JSON.stringify({ senderId: envelope.senderId }),
+      data: JSON.stringify({
+        kind: 'chat-message', senderId: envelope.senderId, senderName: from, roomId: 'voip', roomName: 'voip',
+        timestamp: envelope.timestamp || Date.now(), text,
+      }),
     };
   }
   if (!data) return;
