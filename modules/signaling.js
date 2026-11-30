@@ -20,6 +20,10 @@
  * into the Socket.IO room) so the client's liveness watchdog works as before.
  */
 const crypto = require('crypto');
+const push = require('./push');
+
+// Directed messages go to inbox-<roomKey>-<deviceId>. A device whose inbox has no sockets is offline.
+const INBOX_RE = /^inbox-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 // phone → Set<socketId> — shared with the users router for /api/users/lookup
 const onlinePhones = new Map();
@@ -65,6 +69,8 @@ function setupSignaling(httpServer, verifyToken) {
 
       socket.join(room);
       joinedRooms.add(room);
+      // The app sends its FCM token with the join so this device can be woken when its app is closed.
+      if (clientData?.deviceId && clientData.fcmToken) push.registerToken(clientData.deviceId, clientData.fcmToken, phone);
 
       if (room.startsWith('observable-')) {
         if (!observableMembers.has(room)) observableMembers.set(room, new Map());
@@ -98,6 +104,11 @@ function setupSignaling(httpServer, verifyToken) {
       };
       // Broadcast to everyone in the room including the sender (echo for liveness watchdog).
       io.to(room).emit('message', { room, ...envelope });
+      // Offline target (no socket in its inbox): wake it with a push. Calls, live rings and direct messages only.
+      const inbox = INBOX_RE.exec(room);
+      if (inbox && !io.sockets.adapter.rooms.get(room)?.size) {
+        push.notify(inbox[1], { ...message, messageId: message.messageId || envelope.id });
+      }
     });
 
     socket.on('disconnect', () => {
