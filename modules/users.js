@@ -18,12 +18,22 @@ const crypto = require('crypto');
 let DatabaseSync = null;
 try { ({ DatabaseSync } = require('node:sqlite')); } catch (_) { /* fallback below */ }
 const { FAMILY_DIR } = require('./storage');
+const push = require('./push');
 
 // DATA_DIR is the parent that holds both family/ and voip/ as siblings.
 const DATA_DIR = path.dirname(FAMILY_DIR);
 const VOIP_DIR = path.join(DATA_DIR, 'voip');
 const DB_PATH = path.join(VOIP_DIR, 'users.db');
-const PHONE_RE = /^[0-9]{7,15}$/;
+// Accepts a local number (digits only, e.g. 9876543210) or an international one with a
+// country code (+971501234567). The stored form is kept as typed, so existing accounts still match.
+const PHONE_RE = /^(\+[1-9][0-9]{6,14}|[0-9]{7,15})$/;
+
+/** Strip spaces/dashes/brackets; turn an international "00" prefix into "+". */
+function normalizePhone(raw) {
+  let p = String(raw ?? '').replace(/[\s\-().]/g, '');
+  if (p.startsWith('00')) p = '+' + p.slice(2);
+  return p;
+}
 
 // In-memory reference to the open database handle.
 let db = null;
@@ -247,11 +257,11 @@ const ah = fn => (req, res, next) => fn(req, res, next).catch(next);
 const fail = (status, msg) => Object.assign(new Error(msg), { status });
 
 router.post('/api/register', ah(async (req, res) => {
-  const phone = String(req.body?.phone ?? '').replace(/\s/g, '');
+  const phone = normalizePhone(req.body?.phone);
   const password = String(req.body?.password ?? '');
   const name = String(req.body?.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
 
-  if (!PHONE_RE.test(phone)) throw fail(400, 'Invalid phone number (7–15 digits, optional leading +)');
+  if (!PHONE_RE.test(phone)) throw fail(400, 'Invalid phone number: enter 7–15 digits, or with country code like +971 50 123 4567');
   if (password.length < 6) throw fail(400, 'Password must be at least 6 characters');
   if (!name) throw fail(400, 'Name is required');
 
@@ -265,7 +275,7 @@ router.post('/api/register', ah(async (req, res) => {
 }));
 
 router.post('/api/login', ah(async (req, res) => {
-  const phone = String(req.body?.phone ?? '').replace(/\s/g, '');
+  const phone = normalizePhone(req.body?.phone);
   const password = String(req.body?.password ?? '');
   const ip = clientIp(req);
 
@@ -314,7 +324,7 @@ router.get('/api/users/search', (req, res) => {
   const filtered = rows
     .filter(r => { const role = roleFor(r.phone) || r.role || 'user'; return role !== 'admin' && role !== 'root'; })
     .slice(0, 20);
-  res.json(filtered.map((r) => ({ phone: r.phone, name: r.name, online: !!(_onlinePhones?.has(r.phone)) })));
+  res.json(filtered.map((r) => ({ phone: r.phone, name: r.name, online: !!(_onlinePhones?.has(r.phone)), deviceId: push.deviceForPhone(r.phone) })));
 });
 
 /** POST /api/users/lookup  body: { phones: string[] }  — batch registration + online status check */
@@ -332,7 +342,7 @@ router.post('/api/users/lookup', (req, res) => {
   );
   res.json(phones
     .filter((p) => found.has(p))
-    .map((p) => ({ phone: p, name: found.get(p), online: !!(_onlinePhones?.has(p)) })));
+    .map((p) => ({ phone: p, name: found.get(p), online: !!(_onlinePhones?.has(p)), deviceId: push.deviceForPhone(p) })));
 });
 
 // ── Admin middleware ──────────────────────────────────────────────────────────

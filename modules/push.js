@@ -189,4 +189,29 @@ function dedupe(key) {
   return false;
 }
 
-module.exports = { registerToken, notify, hasToken: (id) => tokens.has(id) };
+/** phone → most recent device that joined with it. Written on every join, so builds without push count too. */
+const PHONES_FILE = path.join(VOIP_DIR, 'phone-devices.json');
+const phoneDevices = new Map();
+try {
+  for (const [phone, v] of Object.entries(JSON.parse(fs.readFileSync(PHONES_FILE, 'utf8')))) phoneDevices.set(phone, v);
+} catch { /* first run */ }
+
+function seeDevice(phone, deviceId) {
+  if (!phone || typeof deviceId !== 'string' || !deviceId) return;
+  const prev = phoneDevices.get(phone);
+  if (prev?.deviceId === deviceId && Date.now() - prev.updatedAt < 60_000) return;
+  phoneDevices.set(phone, { deviceId, updatedAt: Date.now() });
+  try {
+    fs.mkdirSync(VOIP_DIR, { recursive: true });
+    fs.writeFileSync(PHONES_FILE, JSON.stringify(Object.fromEntries(phoneDevices)), { mode: 0o600 });
+  } catch (err) {
+    console.warn('[push] could not save phone devices:', err.message);
+  }
+}
+
+/** Most recently seen device for a phone number, or null. */
+function deviceForPhone(phone) {
+  return phoneDevices.get(phone)?.deviceId ?? null;
+}
+
+module.exports = { registerToken, notify, seeDevice, deviceForPhone, hasToken: (id) => tokens.has(id) };

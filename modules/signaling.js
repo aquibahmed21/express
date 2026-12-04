@@ -71,6 +71,8 @@ function setupSignaling(httpServer, verifyToken) {
       joinedRooms.add(room);
       // The app sends its FCM token with the join so this device can be woken when its app is closed.
       if (clientData?.deviceId && clientData.fcmToken) push.registerToken(clientData.deviceId, clientData.fcmToken, phone);
+      // Every build sends its deviceId on join; remember it so offline contacts can still be reached.
+      if (clientData?.deviceId) push.seeDevice(phone, clientData.deviceId);
 
       if (room.startsWith('observable-')) {
         if (!observableMembers.has(room)) observableMembers.set(room, new Map());
