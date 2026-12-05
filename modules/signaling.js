@@ -109,7 +109,15 @@ function setupSignaling(httpServer, verifyToken) {
       // Offline target (no socket in its inbox): wake it with a push. Calls, live rings and direct messages only.
       const inbox = INBOX_RE.exec(room);
       if (inbox && !io.sockets.adapter.rooms.get(room)?.size) {
-        push.notify(inbox[1], { ...message, messageId: message.messageId || envelope.id });
+        const targetDeviceId = inbox[1];
+        push.notify(targetDeviceId, { ...message, messageId: message.messageId || envelope.id })
+          .then((status) => {
+            // Tell the SENDER what happened, so the UI can say "they haven't opened MeshCall" instead of guessing.
+            if (status !== 'skipped' && socket.connected) {
+              socket.emit('push-status', { room, targetDeviceId, messageType: message.messageType, callId: message.callId, status });
+            }
+          })
+          .catch((err) => console.warn('[push] notify error:', err.message));
       }
     });
 

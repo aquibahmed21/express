@@ -137,15 +137,20 @@ async function sendData(deviceId, data) {
  * Maps an offline-addressed envelope to a push. Calls and live rings wake the phone with a ringing
  * notification; direct messages show a message notification. Everything else is not pushed.
  */
-function notify(deviceId, envelope) {
-  if (!loadKey() || !tokens.has(deviceId) || !envelope) return;
+async function notify(deviceId, envelope) {
+  // Resolves to what happened, so the caller can tell the sender the truth:
+  // 'no-token' = this device never opened MeshCall with notifications on (cannot be woken),
+  // 'sent' = FCM accepted the message, 'failed' = FCM rejected it, 'skipped' = nothing to send.
+  if (!envelope) return 'skipped';
+  if (!loadKey()) return 'skipped';
+  if (!tokens.has(deviceId)) return 'no-token';
   const from = envelope.senderName || 'MeshCall';
   let data = null;
   if (envelope.messageType === 'call-invite') {
     const kind = envelope.payload?.callKind;
     const media = envelope.payload?.media || 'audio';
     const key = `${deviceId}:call:${envelope.callId || envelope.messageId}`;
-    if (dedupe(key)) return;
+    if (dedupe(key)) return 'sent';
     data = {
       type: 'call', tag: `call-${envelope.callId || envelope.messageId}`,
       title: kind === 'group' ? `${from} invited you to a group call` : `${from} is calling`,
@@ -157,7 +162,7 @@ function notify(deviceId, envelope) {
     };
   } else if (envelope.messageType === 'live-started' || (envelope.messageType === 'live-viewer-added' && envelope.payload?.ring)) {
     const key = `${deviceId}:live:${envelope.payload?.streamId || envelope.messageId}`;
-    if (dedupe(key)) return;
+    if (dedupe(key)) return 'sent';
     data = {
       type: 'live', tag: `live-${envelope.payload?.streamId || envelope.messageId}`,
       title: `${from} is live`, body: envelope.payload?.title || 'Live stream',
@@ -177,8 +182,13 @@ function notify(deviceId, envelope) {
       }),
     };
   }
-  if (!data) return;
-  sendData(deviceId, data).catch((err) => console.warn('[push] send error:', err.message));
+  if (!data) return 'skipped';
+  try {
+    return (await sendData(deviceId, data)) ? 'sent' : (tokens.has(deviceId) ? 'failed' : 'no-token');
+  } catch (err) {
+    console.warn('[push] send error:', err.message);
+    return 'failed';
+  }
 }
 
 function dedupe(key) {
