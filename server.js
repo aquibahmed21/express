@@ -6,6 +6,7 @@ const { authRouter } = require('./modules/auth');
 const { expenseRouter } = require('./modules/expense');
 const { usersRouter, loadUsers, verifyToken, setOnlinePhones } = require('./modules/users');
 const { setupSignaling, onlinePhones } = require('./modules/signaling');
+const { setupFiles, filesHttpRouter } = require('./modules/files');
 
 const app = express();
 const server = http.createServer(app);
@@ -23,6 +24,7 @@ app.use(expenseRouter);
 app.use(express.json());
 app.use(authRouter);
 app.use(usersRouter);
+app.use(filesHttpRouter(verifyToken));
 
 app.get('/', (req, res) => {
   res.json({ message: 'Hello from Express', time: new Date().toISOString() });
@@ -43,6 +45,7 @@ async function start() {
     loadUsers().catch(e => console.error('users load failed:', e.message)),
   ]);
   setupSignaling(server, verifyToken);
+  setupFiles(server, verifyToken);
   setOnlinePhones(onlinePhones);
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on port ${PORT}`);
