@@ -4,8 +4,13 @@
  *
  * Message rules are documented in meshcall: src/files/protocol.ts (both ends must agree).
  *
- * Layout under FILES_DIR (default: <repo>/files, gitignored; the host app can point it outside
- * the repo so "Update server" does not remove files):
+ * Each project has its own files folder:
+ *   family  ->  <FAMILY_DIR>/files          (e.g. /sdcard/VpsHost/family/files)
+ *   voip    ->  <DATA_DIR>/voip/files       (DATA_DIR = parent of FAMILY_DIR, like users.db)
+ * The client names the project in the handshake (auth.project) or in the HTTP query (?project=).
+ * Unknown projects are refused, so nothing is written outside these folders.
+ *
+ * Layout inside a project folder:
  *   <id>            the complete, hash-verified file
  *   <id>.part       bytes received so far (never served)
  *   <id>.meta.json  metadata
@@ -16,40 +21,46 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
+const { FAMILY_DIR } = require('./storage');
 
-const FILES_DIR = process.env.FILES_DIR || path.join(__dirname, '..', 'files');
+const DATA_DIR = path.dirname(FAMILY_DIR);
+/** project name -> files folder. Add a project here to give it its own folder. */
+const PROJECT_DIRS = {
+  family: path.join(FAMILY_DIR, 'files'),
+  voip: path.join(DATA_DIR, 'voip', 'files'),
+};
+const projectDir = (project) => (typeof project === 'string' && Object.prototype.hasOwnProperty.call(PROJECT_DIRS, project) ? PROJECT_DIRS[project] : null);
+
 const MAX_FILE_BYTES = Number(process.env.FILES_MAX_BYTES) || 512 * 1024 * 1024;
 const MAX_THUMB_BYTES = 1024 * 1024;
 const MAX_CHUNK_BYTES = 1024 * 1024;
 const ID_RE = /^[0-9a-f]{64}_\d+$/;
-const MAX_META_BYTES = 8 * 1024;
 
 const isId = (id) => typeof id === 'string' && ID_RE.test(id) && Number(id.split('_')[1]) <= MAX_FILE_BYTES;
-const paths = (id) => ({
-  final: path.join(FILES_DIR, id),
-  part: path.join(FILES_DIR, `${id}.part`),
-  meta: path.join(FILES_DIR, `${id}.meta.json`),
-  thumb: path.join(FILES_DIR, `${id}.thumb`),
+const paths = (dir, id) => ({
+  final: path.join(dir, id),
+  part: path.join(dir, `${id}.part`),
+  meta: path.join(dir, `${id}.meta.json`),
+  thumb: path.join(dir, `${id}.thumb`),
 });
 const exists = (p) => fsp.access(p).then(() => true, () => false);
 
-/** Serialise work per id, so two sockets uploading the same file cannot interleave writes. */
+/** Serialise work per project and id, so two sockets uploading the same file cannot interleave writes. */
 const locks = new Map();
-function withLock(id, fn) {
-  const prev = locks.get(id) || Promise.resolve();
+function withLock(key, fn) {
+  const prev = locks.get(key) || Promise.resolve();
   const job = prev.then(fn, fn);
   const settled = job.catch(() => undefined);
-  locks.set(id, settled);
+  locks.set(key, settled);
   settled.then(() => {
-    if (locks.get(id) === settled) locks.delete(id);
+    if (locks.get(key) === settled) locks.delete(key);
   });
   return job;
 }
 
-async function readMeta(id, fallback = true) {
+async function readMeta(dir, id, fallback = true) {
   try {
-    const raw = await fsp.readFile(paths(id).meta, 'utf8');
-    return JSON.parse(raw);
+    return JSON.parse(await fsp.readFile(paths(dir, id).meta, 'utf8'));
   } catch {
     if (!fallback) return null;
     return { id, name: id, mime: 'application/octet-stream', size: Number(id.split('_')[1]) };
@@ -79,11 +90,18 @@ async function hashFile(file) {
   return hash.digest('hex');
 }
 
+function toBuffer(data) {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+
 /** Upload handling for one message. Returns the reply message, or null for no reply. */
-async function handleUpload(msg) {
+async function handleUpload(dir, msg) {
   const { type, id } = msg;
-  await fsp.mkdir(FILES_DIR, { recursive: true });
-  const p = paths(id);
+  await fsp.mkdir(dir, { recursive: true });
+  const p = paths(dir, id);
   const size = Number(id.split('_')[1]);
 
   if (type === 'UPLOAD_FULL') {
@@ -138,20 +156,13 @@ async function handleUpload(msg) {
   return { type: 'UNAVAILABLE', id, reason: 'bad-request' };
 }
 
-function toBuffer(data) {
-  if (Buffer.isBuffer(data)) return data;
-  if (data instanceof ArrayBuffer) return Buffer.from(data);
-  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  return null;
-}
-
-async function handleDownload(msg) {
+async function handleDownload(dir, msg) {
   const { type, id } = msg;
-  const p = paths(id);
+  const p = paths(dir, id);
 
   if (type === 'DOWNLOAD_METADATA') {
     if (!(await exists(p.final))) return { type: 'UNAVAILABLE', id, reason: 'not-found' };
-    return { type: 'DOWNLOAD_METADATA', id, meta: await readMeta(id) };
+    return { type: 'DOWNLOAD_METADATA', id, meta: await readMeta(dir, id) };
   }
 
   if (type === 'DOWNLOAD_CHUNK') {
@@ -184,41 +195,45 @@ const UPLOAD_TYPES = new Set(['UPLOAD_FULL', 'UPLOAD_METADATA', 'UPLOAD_THUMBNAI
 const DOWNLOAD_TYPES = new Set(['DOWNLOAD_METADATA', 'DOWNLOAD_CHUNK', 'DOWNLOAD_THUMBNAIL']);
 
 /**
- * Route one client message. Replies echo the request's `rid` so the client can pair a reply with
- * its request when several are in flight. Work for one id runs one at a time.
+ * Route one client message inside a project folder. Replies echo the request's `rid` so the client
+ * can pair a reply with its request when several are in flight. Work for one id runs one at a time.
  */
-function processMessage(msg) {
-  return dispatchMessage(msg).then((reply) => (reply && msg && msg.rid !== undefined ? { ...reply, rid: msg.rid } : reply));
+function processMessage(project, msg) {
+  const dir = projectDir(project);
+  if (!dir) return Promise.resolve({ type: 'UNAVAILABLE', id: msg && msg.id, reason: 'bad-request', rid: msg && msg.rid });
+  return dispatchMessage(dir, msg).then((reply) => (reply && msg && msg.rid !== undefined ? { ...reply, rid: msg.rid } : reply));
 }
 
-function dispatchMessage(msg) {
+function dispatchMessage(dir, msg) {
   if (!msg || typeof msg !== 'object' || !isId(msg.id)) return Promise.resolve({ type: 'UNAVAILABLE', id: msg && msg.id, reason: 'bad-request' });
   const run = UPLOAD_TYPES.has(msg.type) ? handleUpload : DOWNLOAD_TYPES.has(msg.type) ? handleDownload : null;
   if (!run) return Promise.resolve({ type: 'UNAVAILABLE', id: msg.id, reason: 'bad-request' });
-  return withLock(msg.id, () => run(msg)).catch((e) => {
+  return withLock(`${dir}|${msg.id}`, () => run(dir, msg)).catch((e) => {
     console.error('files:', msg.type, e.message);
     return { type: 'UNAVAILABLE', id: msg.id, reason: 'bad-request' };
   });
+}
+
+/** Partial uploads nobody finished are removed after PART_TTL_MS, so abandoned files do not fill the disk. */
+const PART_TTL_MS = 3 * 24 * 60 * 60 * 1000;
+async function sweepStaleParts() {
+  for (const dir of Object.values(PROJECT_DIRS)) {
+    try {
+      for (const name of await fsp.readdir(dir)) {
+        if (!name.endsWith('.part')) continue;
+        const st = await fsp.stat(path.join(dir, name)).catch(() => null);
+        if (st && Date.now() - st.mtimeMs > PART_TTL_MS) await fsp.rm(path.join(dir, name), { force: true });
+      }
+    } catch {
+      /* folder not created yet */
+    }
+  }
 }
 
 /**
  * Attach the files protocol to the HTTP server. Uses its own Socket.IO path so it does not
  * share the signaling server's connection handling.
  */
-/** Partial uploads nobody finished are removed after PART_TTL_MS, so abandoned files do not fill the disk. */
-const PART_TTL_MS = 3 * 24 * 60 * 60 * 1000;
-async function sweepStaleParts() {
-  try {
-    for (const name of await fsp.readdir(FILES_DIR)) {
-      if (!name.endsWith('.part')) continue;
-      const st = await fsp.stat(path.join(FILES_DIR, name)).catch(() => null);
-      if (st && Date.now() - st.mtimeMs > PART_TTL_MS) await fsp.rm(path.join(FILES_DIR, name), { force: true });
-    }
-  } catch {
-    /* directory not created yet */
-  }
-}
-
 function setupFiles(httpServer, verifyToken) {
   sweepStaleParts();
   setInterval(sweepStaleParts, 6 * 60 * 60 * 1000).unref();
@@ -230,11 +245,14 @@ function setupFiles(httpServer, verifyToken) {
   });
   io.use((socket, next) => {
     if (!verifyToken(socket.handshake.auth?.token)) return next(new Error('unauthorized'));
+    const project = socket.handshake.auth?.project;
+    if (!projectDir(project)) return next(new Error('unknown project'));
+    socket.data.project = project;
     next();
   });
   io.on('connection', (socket) => {
     socket.on('files:msg', async (msg, ack) => {
-      const reply = await processMessage(msg);
+      const reply = await processMessage(socket.data.project, msg);
       if (reply) socket.emit('files:msg', reply);
       if (typeof ack === 'function') ack(true);
     });
@@ -260,7 +278,7 @@ function parseRange(header, size) {
 }
 
 /**
- * HTTP route for storage-off clients: GET /files/:id, Range, ?t (thumbnail), ?download.
+ * HTTP route for storage-off clients: GET /files/:id?project=..., Range, ?t (thumbnail), ?download.
  * Auth: Bearer token, or ?token= for <img>/<video> URLs that cannot send headers.
  */
 function filesHttpRouter(verifyToken) {
@@ -269,16 +287,17 @@ function filesHttpRouter(verifyToken) {
   router.get('/files/:id', async (req, res) => {
     const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || req.query.token;
     if (!verifyToken(token)) return res.status(401).json({ error: 'unauthorized' });
+    const dir = projectDir(req.query.project);
+    if (!dir) return res.status(400).json({ error: 'unknown project' });
     const id = req.params.id;
     if (!isId(id)) return res.status(400).json({ error: 'bad id' });
-    const p = paths(id);
+    const p = paths(dir, id);
     const thumb = 't' in req.query;
     const file = thumb ? p.thumb : p.final;
     const st = await fsp.stat(file).catch(() => null);
     if (!st) return res.status(404).json({ error: 'not found' });
-    const meta = await readMeta(id);
-    const mime = thumb ? 'image/jpeg' : meta.mime;
-    res.setHeader('Content-Type', mime);
+    const meta = await readMeta(dir, id);
+    res.setHeader('Content-Type', thumb ? 'image/jpeg' : meta.mime);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=86400');
     if ('download' in req.query) {
@@ -301,4 +320,4 @@ function filesHttpRouter(verifyToken) {
   return router;
 }
 
-module.exports = { setupFiles, filesHttpRouter, FILES_DIR, MAX_FILE_BYTES, processMessage, parseRange };
+module.exports = { setupFiles, filesHttpRouter, PROJECT_DIRS, MAX_FILE_BYTES, processMessage, parseRange };

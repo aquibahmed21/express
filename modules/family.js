@@ -58,7 +58,8 @@ const familyRouter = express.Router();
 
 /** Validates :id for every route that has one. */
 familyRouter.param('id', (req, res, next, id) => {
-  if (!SAFE_ID.test(id) || id === 'photos') return void res.status(400).json({ error: 'invalid family id (lowercase letters, digits, - and _)' });
+  // 'photos' and 'files' are folder names inside the family area (files = the shared file store), so they are reserved.
+  if (!SAFE_ID.test(id) || id === 'photos' || id === 'files') return void res.status(400).json({ error: 'invalid family id (lowercase letters, digits, - and _)' });
   next();
 });
 
