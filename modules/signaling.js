@@ -21,6 +21,7 @@
  */
 const crypto = require('crypto');
 const push = require('./push');
+const outbox = require('./outbox');
 
 // Directed messages go to inbox-<roomKey>-<deviceId>. A device whose inbox has no sockets is offline.
 const INBOX_RE = /^inbox-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -87,6 +88,15 @@ function setupSignaling(httpServer, verifyToken) {
 
       socket.emit('room_opened', { room });
       if (typeof ack === 'function') ack({ ok: true });
+
+      // Hand over chat messages that arrived while this device was offline. Only to the device the inbox
+      // belongs to, as it says on join.
+      const own = INBOX_RE.exec(room);
+      if (own && clientData?.deviceId && own[1].toLowerCase() === String(clientData.deviceId).toLowerCase()) {
+        const waiting = outbox.take(room);
+        for (const envelope of waiting) socket.emit('message', { room, ...envelope });
+        if (waiting.length) console.log(`[outbox] delivered ${waiting.length} stored message(s) to ${own[1].slice(0, 8)}`);
+      }
     });
 
     socket.on('leave_room', ({ room } = {}) => {
@@ -110,6 +120,8 @@ function setupSignaling(httpServer, verifyToken) {
       const inbox = INBOX_RE.exec(room);
       if (inbox && !io.sockets.adapter.rooms.get(room)?.size) {
         const targetDeviceId = inbox[1];
+        // Keep chat messages until the device is back (see outbox.js); calls are not kept.
+        outbox.keep(room, envelope);
         push.notify(targetDeviceId, { ...message, messageId: message.messageId || envelope.id })
           .then((status) => {
             // Tell the SENDER what happened, so the UI can say "they haven't opened MeshCall" instead of guessing.
