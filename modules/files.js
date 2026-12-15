@@ -22,6 +22,7 @@ const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
 const { FAMILY_DIR } = require('./storage');
+const auth = require('./auth');
 
 const DATA_DIR = path.dirname(FAMILY_DIR);
 /** project name -> files folder. Add a project here to give it its own folder. */
@@ -30,6 +31,19 @@ const PROJECT_DIRS = {
   voip: path.join(DATA_DIR, 'voip', 'files'),
 };
 const projectDir = (project) => (typeof project === 'string' && Object.prototype.hasOwnProperty.call(PROJECT_DIRS, project) ? PROJECT_DIRS[project] : null);
+
+/**
+ * Who may use a project's files. voip uses the MeshCall account token. family uses the family login
+ * token (auth.js): viewers may download, writers/admins/root may also upload. Returns
+ * { canUpload } or null when the token is not accepted.
+ */
+function authorize(project, token, verifyToken) {
+  if (project === 'family') {
+    const a = auth.readToken(token);
+    return a ? { canUpload: auth.RANK[a.role] >= auth.RANK.writer } : null;
+  }
+  return verifyToken(token) ? { canUpload: true } : null;
+}
 
 const MAX_FILE_BYTES = Number(process.env.FILES_MAX_BYTES) || 512 * 1024 * 1024;
 const MAX_THUMB_BYTES = 1024 * 1024;
@@ -244,14 +258,21 @@ function setupFiles(httpServer, verifyToken) {
     maxHttpBufferSize: 2 * 1024 * 1024,
   });
   io.use((socket, next) => {
-    if (!verifyToken(socket.handshake.auth?.token)) return next(new Error('unauthorized'));
     const project = socket.handshake.auth?.project;
     if (!projectDir(project)) return next(new Error('unknown project'));
+    const who = authorize(project, socket.handshake.auth?.token, verifyToken);
+    if (!who) return next(new Error('unauthorized'));
     socket.data.project = project;
+    socket.data.canUpload = who.canUpload;
     next();
   });
   io.on('connection', (socket) => {
     socket.on('files:msg', async (msg, ack) => {
+      if (!socket.data.canUpload && msg && UPLOAD_TYPES.has(msg.type)) {
+        socket.emit('files:msg', { type: 'UNAVAILABLE', id: msg.id, reason: 'forbidden', rid: msg.rid });
+        if (typeof ack === 'function') ack(true);
+        return;
+      }
       const reply = await processMessage(socket.data.project, msg);
       if (reply) socket.emit('files:msg', reply);
       if (typeof ack === 'function') ack(true);
@@ -286,9 +307,9 @@ function filesHttpRouter(verifyToken) {
   const router = express.Router();
   router.get('/files/:id', async (req, res) => {
     const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || req.query.token;
-    if (!verifyToken(token)) return res.status(401).json({ error: 'unauthorized' });
     const dir = projectDir(req.query.project);
     if (!dir) return res.status(400).json({ error: 'unknown project' });
+    if (!authorize(req.query.project, token, verifyToken)) return res.status(401).json({ error: 'unauthorized' });
     const id = req.params.id;
     if (!isId(id)) return res.status(400).json({ error: 'bad id' });
     const p = paths(dir, id);
@@ -297,7 +318,14 @@ function filesHttpRouter(verifyToken) {
     const st = await fsp.stat(file).catch(() => null);
     if (!st) return res.status(404).json({ error: 'not found' });
     const meta = await readMeta(dir, id);
-    res.setHeader('Content-Type', thumb ? 'image/jpeg' : meta.mime);
+    let thumbType = 'image/jpeg';
+    if (thumb) {
+      const head = Buffer.alloc(6);
+      const fh = await fsp.open(file, 'r');
+      try { await fh.read(head, 0, 6, 0); } finally { await fh.close(); }
+      if (/^GIF8[79]a$/.test(head.toString('ascii'))) thumbType = 'image/gif';
+    }
+    res.setHeader('Content-Type', thumb ? thumbType : meta.mime);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=86400');
     if ('download' in req.query) {

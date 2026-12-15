@@ -266,4 +266,4 @@ router.delete('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   res.json({ message: 'removed' });
 }));
 
-module.exports = { authRouter: router, initAuth, guard, hasFamily, familyList, addFamily, removeFamily, buildDb };
+module.exports = { authRouter: router, initAuth, guard, readToken, RANK, hasFamily, familyList, addFamily, removeFamily, buildDb };
