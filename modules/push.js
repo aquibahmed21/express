@@ -156,7 +156,7 @@ async function notify(deviceId, envelope) {
       title: kind === 'group' ? `${from} invited you to a group call` : `${from} is calling`,
       body: media === 'video' ? 'Video call' : 'Audio call',
       data: JSON.stringify({
-        kind: 'incoming-call', callId: envelope.callId, callerId: envelope.senderId, callerName: from,
+        kind: 'incoming-call', action: 'open', callId: envelope.callId, callerId: envelope.senderId, callerName: from,
         callType: kind === 'group' ? 'group' : media, roomName: 'voip', at: Date.now(),
       }),
     };
@@ -167,7 +167,7 @@ async function notify(deviceId, envelope) {
       type: 'live', tag: `live-${envelope.payload?.streamId || envelope.messageId}`,
       title: `${from} is live`, body: envelope.payload?.title || 'Live stream',
       data: JSON.stringify({
-        kind: 'incoming-call', callId: envelope.payload?.streamId, callerId: envelope.senderId, callerName: from,
+        kind: 'incoming-call', action: 'open', callId: envelope.payload?.streamId, callerId: envelope.senderId, callerName: from,
         callType: 'live', roomName: 'voip', at: Date.now(),
       }),
     };
