@@ -70,7 +70,7 @@ lock further tries for a few minutes. Changing a PIN or role ends that account's
 
 | Route | Who |
 |---|---|
-| `GET /public/families`, `GET /public/family/:id` | none (read-only; full tree, no privacy rules for now) |
+| `GET /public/families`, `GET /public/family/:id` | none (read-only; first name word, gender, religion only; no divorced/separated or multiple spouses) |
 | `GET /families`, `POST /families {id,name,adminPin}`, `DELETE /family/:id` | root |
 | `GET /family/:id`, `GET /family/:id/photos[/file]` | viewer+ |
 | `POST /family/:id`, `POST /family/:id/photos[?name=]`, `DELETE /family/:id/photos/:file` | writer+ |

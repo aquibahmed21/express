@@ -8,7 +8,7 @@
  * Every route needs a login token (see auth.js), except the two /public routes below.
  * Roles: viewer < writer < admin < root.
  *   GET    /public/families                none    -> [{ id, name }]  (names only; for the read-only family chooser)
- *   GET    /public/family/:id              none    -> the full tree (no privacy rules for now)
+ *   GET    /public/family/:id              none    -> a REDACTED tree: first name word, gender, religion; no divorced/separated or multiple spouses
  *   GET    /families                       root    -> [{ id, name, users, photos, updated }]
  *   POST   /families                       root    { id, name?, adminPin, adminLabel? } create a family
  *   DELETE /family/:id                     root    delete the family, its pictures and its PINs
@@ -77,7 +77,44 @@ const jsonBody = express.json({ limit: MAX_JSON_BYTES });
 const validDoc = (d) => !!d && typeof d === 'object';
 
 // ---- public, read-only view -----------------------------------------------------------------
-// No privacy rules for now: everybody, signed in or not, sees the full tree. Only editing needs a login.
+// What an anonymous visitor may see: first word of the name, gender and religion. Redaction happens
+// here, on the server, so the full data never leaves it.
+//  - private/protected people are dropped with their branch
+//  - divorced/separated spouses are dropped; a person with more than one spouse shows none
+//  - children of a dropped spouse stay, directly under the other parent
+const HIDDEN = new Set(['private', 'protected']);
+const norm = (v) => String(v ?? '').trim().toLowerCase();
+const ended = (p) => ['divorced', 'separated'].includes(norm(p?.maritalStatus));
+const visible = (p) => p && typeof p === 'object' && !HIDDEN.has(norm(p.privacy || 'public'));
+
+function redactPerson(p, depth = 0) {
+  if (!visible(p) || depth > 60) return null;
+  const spouses = (Array.isArray(p.spouses) ? p.spouses : []).filter(s => s && typeof s === 'object');
+  const kids = [...(Array.isArray(p.children) ? p.children : [])];
+  const keptSpouses = [];
+  for (const s of spouses) {
+    if (spouses.length > 1 || ended(s)) { if (Array.isArray(s.children)) kids.push(...s.children); continue; }
+    keptSpouses.push(s);
+  }
+  const out = {
+    name: String(p.name ?? '').trim().split(/\s+/)[0].slice(0, 60),
+    gender: p.gender === 'Female' ? 'Female' : 'Male'
+  };
+  if (p.religion) out.religion = String(p.religion).slice(0, 40);
+  if (p.serial != null) out.serial = p.serial;
+  const sp = keptSpouses.map(s => redactPerson({ ...s, children: s.children }, depth + 1)).filter(Boolean);
+  const ch = kids.map(c => redactPerson(c, depth + 1)).filter(Boolean);
+  if (sp.length) out.spouses = sp;
+  if (ch.length) out.children = ch;
+  return out;
+}
+
+function redactDoc(doc) {
+  const root = redactPerson(doc?.rootPerson);
+  if (!root) return {};
+  return { familyName: doc.familyName, date: doc.date, rootPerson: root };
+}
+
 familyRouter.get('/public/families', ah(async (_req, res) => {
   res.set('Cache-Control', 'public, max-age=60');
   res.json(auth.familyList().map(f => ({ id: f.id, name: f.name })).sort((a, b) => a.name.localeCompare(b.name)));
@@ -87,7 +124,7 @@ familyRouter.get('/public/family/:id', needFamily, ah(async (req, res) => {
   let doc = {};
   try { doc = JSON.parse((await readDoc(req.params.id)) ?? '{}'); } catch { /* unreadable file: show nothing */ }
   res.set('Cache-Control', 'no-store');
-  res.json(doc);
+  res.json(redactDoc(doc));
 }));
 
 familyRouter.get('/families', auth.guard('root'), ah(async (_req, res) => {
