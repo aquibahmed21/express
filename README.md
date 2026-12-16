@@ -71,6 +71,9 @@ lock further tries for a few minutes. Changing a PIN or role ends that account's
 | Route | Who |
 |---|---|
 | `GET /public/families`, `GET /public/family/:id` | none (read-only; the full tree, no privacy rules) |
+| `POST /public/family/:id/suggestions` | none (a visitor proposes a correction; 6 per hour per address) |
+| `GET /family/:id/suggestions`, `POST /family/:id/suggestions/:sid/approve\|reject` | admin+ |
+| `GET /family/:id/history`, `POST /family/:id/history/:hid/restore` | admin+ (every save keeps the version it replaced, last 40) |
 | `GET /families`, `POST /families {id,name,adminPin}`, `DELETE /family/:id` | root |
 | `GET /family/:id`, `GET /family/:id/photos[/file]` | viewer+ |
 | `POST /family/:id`, `POST /family/:id/photos[?name=]`, `DELETE /family/:id/photos/:file` | writer+ |

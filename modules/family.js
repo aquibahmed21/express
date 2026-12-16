@@ -14,6 +14,11 @@
  *   DELETE /family/:id                     root    delete the family, its pictures and its PINs
  *   GET    /family/:id                     viewer  -> that family's JSON
  *   POST   /family/:id                     writer  replace the JSON (the family must already exist)
+ *   POST   /public/family/:id/suggestions  none    { serial, field, value, note?, from? } suggest a correction (rate limited)
+ *   GET    /family/:id/suggestions         admin   -> pending suggestions
+ *   POST   /family/:id/suggestions/:sid/approve|reject   admin   apply or drop one
+ *   GET    /family/:id/history             admin   -> earlier versions [{ id, at, by, role, summary, members }]
+ *   POST   /family/:id/history/:hid/restore admin  bring an earlier version back (the current one is kept in history)
  *   GET    /family/:id/photos              viewer  -> ["a1b2.jpg", ...]
  *   POST   /family/:id/photos[?name=<n>]   writer  upload one image (raw body, Content-Type image/*) -> 201 { file, url }
  *   GET    /family/:id/photos/:file        viewer  the image (token may be passed as ?token= for <img>)
@@ -113,11 +118,160 @@ familyRouter.get('/family/:id', auth.guard('viewer'), needFamily, ah(async (req,
   res.type('application/json').send((await readDoc(req.params.id)) ?? '{}');
 }));
 
+// ---- history: every save keeps the version it replaced -------------------------------------------
+const MAX_HISTORY = Number(process.env.FAMILY_HISTORY_MAX || 40);
+const MAX_SUGGESTIONS = 200;
+const historyDir = (id) => path.join(FAMILY_DIR, id, 'history');
+const suggestionsPath = (id) => path.join(FAMILY_DIR, id, 'suggestions.json');
+const HISTORY_ID = /^\d{13}-[a-f0-9]{4}$/;
+
+/** serial -> person (without the nested branches) for every person in a tree. */
+function peopleBySerial(doc) {
+  const map = new Map();
+  const walk = (p, depth = 0) => {
+    if (!p || typeof p !== 'object' || depth > 80) return;
+    const { spouses, children, ...rest } = p;
+    if (rest.serial != null) map.set(String(rest.serial), rest);
+    (Array.isArray(spouses) ? spouses : []).forEach(x => walk(x, depth + 1));
+    (Array.isArray(children) ? children : []).forEach(x => walk(x, depth + 1));
+  };
+  walk(doc?.rootPerson);
+  return map;
+}
+
+/** One line telling what a save changed: "2 added (Ali, Sara), 1 removed (Omar), 3 edited". */
+function summarize(before, after) {
+  const a = peopleBySerial(before), b = peopleBySerial(after);
+  const added = [], removed = [];
+  let edited = 0;
+  for (const [k, v] of b) { if (!a.has(k)) added.push(v.name || '#' + k); else if (JSON.stringify(a.get(k)) !== JSON.stringify(v)) edited++; }
+  for (const [k, v] of a) if (!b.has(k)) removed.push(v.name || '#' + k);
+  const list = (arr) => arr.slice(0, 3).join(', ') + (arr.length > 3 ? ` +${arr.length - 3}` : '');
+  const parts = [];
+  if (added.length) parts.push(`${added.length} added (${list(added)})`);
+  if (removed.length) parts.push(`${removed.length} removed (${list(removed)})`);
+  if (edited) parts.push(`${edited} edited`);
+  return { text: parts.join(', ') || 'saved with no visible change', members: b.size };
+}
+
+async function pushHistory(id, oldText, newDoc, who, note) {
+  if (!oldText) return;
+  let before; try { before = JSON.parse(oldText); } catch { return; }
+  if (!before || !before.rootPerson) return;
+  const sum = summarize(before, newDoc);
+  const hid = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+  await fs.mkdir(historyDir(id), { recursive: true });
+  await atomicWrite(path.join(historyDir(id), hid + '.json'), JSON.stringify({
+    at: Date.now(), by: String(who?.label || 'unknown').slice(0, 40), role: who?.role || '', summary: note || sum.text,
+    members: peopleBySerial(before).size, doc: before
+  }));
+  const files = (await fs.readdir(historyDir(id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort();
+  for (const old of files.slice(0, Math.max(0, files.length - MAX_HISTORY))) await fs.rm(path.join(historyDir(id), old), { force: true });
+}
+
+async function writeDoc(id, doc, who, note) {
+  const oldText = await readDoc(id);
+  await fs.mkdir(photosDir(id), { recursive: true });
+  await pushHistory(id, oldText, doc, who, note);
+  await atomicWrite(jsonPath(id), JSON.stringify(doc, null, 2));
+}
+
 familyRouter.post('/family/:id', auth.guard('writer'), needFamily, jsonBody, ah(async (req, res) => {
   if (!validDoc(req.body)) return void res.status(400).json({ error: 'JSON object or array required' });
-  await fs.mkdir(photosDir(req.params.id), { recursive: true });
-  await atomicWrite(jsonPath(req.params.id), JSON.stringify(req.body, null, 2));
+  await writeDoc(req.params.id, req.body, req.auth);
   res.json({ message: 'family updated', id: req.params.id });
+}));
+
+familyRouter.get('/family/:id/history', auth.guard('admin'), needFamily, ah(async (req, res) => {
+  const names = (await fs.readdir(historyDir(req.params.id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort().reverse();
+  const out = [];
+  for (const n of names) {
+    try {
+      const { at, by, role, summary, members } = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), n), 'utf-8'));
+      out.push({ id: n.replace(/\.json$/, ''), at, by, role, summary, members });
+    } catch { /* unreadable snapshot: skip */ }
+  }
+  res.json(out);
+}));
+
+familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needFamily, ah(async (req, res) => {
+  if (!HISTORY_ID.test(req.params.hid)) return void res.status(400).json({ error: 'invalid version' });
+  let snap;
+  try { snap = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), req.params.hid + '.json'), 'utf-8')); }
+  catch { return void res.status(404).json({ error: 'version not found' }); }
+  const doc = { ...snap.doc, date: Date.now() };   // newer date, so open pages take the restored tree
+  await writeDoc(req.params.id, doc, req.auth, `before restoring the version of ${new Date(snap.at).toISOString().slice(0, 16).replace('T', ' ')}`);
+  res.json({ message: 'restored', id: req.params.id });
+}));
+
+// ---- suggestions: visitors propose a correction, an admin approves it ------------------------------
+const SUGGEST_FIELDS = { name: 80, alternateName: 80, dob: 10, dod: 10, religion: 40, phone: 40, email: 80, address: 300, notes: 600, story: 3000, other: 600 };
+const hits = new Map();   // ip -> [timestamps]
+function rateOk(ip) {
+  const now = Date.now();
+  const list = (hits.get(ip) || []).filter(t => now - t < 3600e3);
+  if (list.length >= 6) { hits.set(ip, list); return false; }
+  list.push(now); hits.set(ip, list);
+  if (hits.size > 5000) hits.clear();
+  return true;
+}
+async function readSuggestions(id) {
+  try { const a = JSON.parse(await fs.readFile(suggestionsPath(id), 'utf-8')); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+const clip = (v, n) => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, n);
+
+familyRouter.post('/public/family/:id/suggestions', needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => {
+  if (!rateOk(req.ip)) return void res.status(429).json({ error: 'too many suggestions, try again later' });
+  const b = req.body || {};
+  const field = Object.prototype.hasOwnProperty.call(SUGGEST_FIELDS, b.field) ? b.field : null;
+  const serial = Number(b.serial);
+  if (!field || !Number.isFinite(serial)) return void res.status(400).json({ error: 'choose a person and a field' });
+  const value = clip(b.value, SUGGEST_FIELDS[field]);
+  if (!value) return void res.status(400).json({ error: 'write what should change' });
+  const doc = JSON.parse((await readDoc(req.params.id)) ?? '{}');
+  const person = peopleBySerial(doc).get(String(serial));
+  if (!person) return void res.status(404).json({ error: 'person not found' });
+  const list = await readSuggestions(req.params.id);
+  if (list.length >= MAX_SUGGESTIONS) return void res.status(409).json({ error: 'the inbox is full, please try later' });
+  list.push({ id: crypto.randomBytes(4).toString('hex'), at: Date.now(), serial, person: String(person.name || '').slice(0, 80), field, value, note: clip(b.note, 300), from: clip(b.from, 60) });
+  await atomicWrite(suggestionsPath(req.params.id), JSON.stringify(list));
+  res.status(201).json({ message: 'thank you, an admin will review it' });
+}));
+
+familyRouter.get('/family/:id/suggestions', auth.guard('admin'), needFamily, ah(async (req, res) => {
+  res.json((await readSuggestions(req.params.id)).sort((a, b) => b.at - a.at));
+}));
+
+function setField(person, field, value) {
+  if (field === 'other') return false;   // free text: the admin edits by hand
+  person[field] = value;
+  return true;
+}
+
+familyRouter.post('/family/:id/suggestions/:sid/:action', auth.guard('admin'), needFamily, ah(async (req, res) => {
+  const { sid, action } = req.params;
+  if (!['approve', 'reject'].includes(action)) return void res.status(400).json({ error: 'approve or reject' });
+  const list = await readSuggestions(req.params.id);
+  const sg = list.find(x => x.id === sid);
+  if (!sg) return void res.status(404).json({ error: 'suggestion not found' });
+  let applied = false;
+  if (action === 'approve') {
+    const doc = JSON.parse((await readDoc(req.params.id)) ?? '{}');
+    const find = (p, d = 0) => {
+      if (!p || typeof p !== 'object' || d > 80) return null;
+      if (String(p.serial) === String(sg.serial)) return p;
+      for (const x of [...(p.spouses || []), ...(p.children || [])]) { const r = find(x, d + 1); if (r) return r; }
+      return null;
+    };
+    const person = find(doc.rootPerson);
+    if (person && setField(person, sg.field, sg.value)) {
+      doc.date = Date.now();
+      await writeDoc(req.params.id, doc, req.auth, `suggestion approved: ${sg.field} of ${sg.person || '#' + sg.serial}`);
+      applied = true;
+    }
+  }
+  await atomicWrite(suggestionsPath(req.params.id), JSON.stringify(list.filter(x => x.id !== sid)));
+  res.json({ message: action === 'approve' ? (applied ? 'applied' : 'removed (change it by hand)') : 'rejected', applied });
 }));
 
 familyRouter.delete('/family/:id', auth.guard('root'), needFamily, ah(async (req, res) => {

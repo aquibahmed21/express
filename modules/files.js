@@ -39,6 +39,8 @@ const projectDir = (project) => (typeof project === 'string' && Object.prototype
  */
 function authorize(project, token, verifyToken) {
   if (project === 'family') {
+    // No token at all = a visitor: may look at pictures, never upload. A bad token is still refused.
+    if (!token) return { canUpload: false };
     const a = auth.readToken(token);
     return a ? { canUpload: auth.RANK[a.role] >= auth.RANK.writer } : null;
   }
