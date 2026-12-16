@@ -7,6 +7,7 @@ const { expenseRouter } = require('./modules/expense');
 const { usersRouter, loadUsers, verifyToken, setOnlinePhones } = require('./modules/users');
 const { setupSignaling, onlinePhones } = require('./modules/signaling');
 const { setupFiles, filesHttpRouter } = require('./modules/files');
+const { historyRouter } = require('./modules/history');
 
 const app = express();
 const server = http.createServer(app);
@@ -24,6 +25,7 @@ app.use(expenseRouter);
 app.use(express.json());
 app.use(authRouter);
 app.use(usersRouter);
+app.use(historyRouter(verifyToken));
 app.use(filesHttpRouter(verifyToken));
 
 app.get('/', (req, res) => {

@@ -22,6 +22,7 @@
 const crypto = require('crypto');
 const push = require('./push');
 const outbox = require('./outbox');
+const history = require('./history');
 
 // Directed messages go to inbox-<roomKey>-<deviceId>. A device whose inbox has no sockets is offline.
 const INBOX_RE = /^inbox-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -73,7 +74,7 @@ function setupSignaling(httpServer, verifyToken) {
       // The app sends its FCM token with the join so this device can be woken when its app is closed.
       if (clientData?.deviceId && clientData.fcmToken) push.registerToken(clientData.deviceId, clientData.fcmToken, phone);
       // Every build sends its deviceId on join; remember it so offline contacts can still be reached.
-      if (clientData?.deviceId) push.seeDevice(phone, clientData.deviceId);
+      if (clientData?.deviceId) { push.seeDevice(phone, clientData.deviceId); history.seeDevice(phone, clientData.deviceId); }
 
       if (room.startsWith('observable-')) {
         if (!observableMembers.has(room)) observableMembers.set(room, new Map());
@@ -118,6 +119,15 @@ function setupSignaling(httpServer, verifyToken) {
       io.to(room).emit('message', { room, ...envelope });
       // Offline target (no socket in its inbox): wake it with a push. Calls, live rings and direct messages only.
       const inbox = INBOX_RE.exec(room);
+      // Permanent history: file it once per account pair and tell every device of both accounts (desktop, reinstall…).
+      if (inbox && phone) {
+        const rec = history.record(phone, inbox[1], message);
+        if (rec) {
+          for (const [owner, other] of [[phone, rec.peer], [rec.peer, phone]]) {
+            for (const sid of onlinePhones.get(owner) || []) io.to(sid).emit('history-event', { ev: rec.ev, peer: other, peerInfo: history.peerInfo(other) });
+          }
+        }
+      }
       if (inbox && !io.sockets.adapter.rooms.get(room)?.size) {
         const targetDeviceId = inbox[1];
         // Keep chat messages until the device is back (see outbox.js); calls are not kept.
