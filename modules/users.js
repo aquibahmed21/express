@@ -18,6 +18,7 @@ const crypto = require('crypto');
 let DatabaseSync = null;
 try { ({ DatabaseSync } = require('node:sqlite')); } catch (_) { /* fallback below */ }
 const { FAMILY_DIR } = require('./storage');
+const { isOwner } = require('./owner');
 const push = require('./push');
 
 // DATA_DIR is the parent that holds both family/ and voip/ as siblings.
@@ -209,10 +210,10 @@ function roleFor(phone) {
   return null; // use DB value
 }
 
-function makeToken(phone, role) {
+function makeToken(phone, role, hash) {
   const exp = Date.now() + 30 * 24 * 60 * 60 * 1000;
   const header = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
-  const body = Buffer.from(JSON.stringify({ phone, role: role || 'user', exp })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ phone, role: role || 'user', exp, ...(hash ? { h: String(hash).slice(0, 12) } : {}) })).toString('base64url');
   const sig = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest('base64url');
   return `${header}.${body}.${sig}`;
 }
@@ -227,6 +228,12 @@ function verifyToken(token) {
   let payload;
   try { payload = JSON.parse(Buffer.from(body, 'base64url').toString()); } catch { return null; }
   if (!payload || payload.exp < Date.now()) return null;
+  // Blocked or deleted accounts, and tokens from before a password reset, stop working at once.
+  if (db) {
+    const row = db.prepare('SELECT phone, name, role, blocked, salt, hash FROM users WHERE phone = ?').get(payload.phone);
+    if (!row || row.blocked) return null;
+    if (payload.h && payload.h !== String(row.hash).slice(0, 12)) return null;
+  }
   return payload; // { phone, exp }
 }
 
@@ -271,7 +278,7 @@ router.post('/api/register', ah(async (req, res) => {
   const { salt, hash } = hashPassword(password);
   db.prepare('INSERT INTO users (phone, name, salt, hash, created_at) VALUES (?, ?, ?, ?, ?)').run(phone, name, salt, hash, Date.now());
   const role = roleFor(phone) || 'user';
-  res.status(201).json({ token: makeToken(phone, role), name, phone, role });
+  res.status(201).json({ token: makeToken(phone, role, hash), name, phone, role });
 }));
 
 router.post('/api/login', ah(async (req, res) => {
@@ -292,7 +299,7 @@ router.post('/api/login', ah(async (req, res) => {
   byIp.ok(ip);
   byPhone.ok(phone);
   const role = roleFor(phone) || u.role || 'user';
-  res.json({ token: makeToken(phone, role), name: u.name, phone, role });
+  res.json({ token: makeToken(phone, role, u.hash), name: u.name, phone, role });
 }));
 
 router.get('/api/me', (req, res) => {
@@ -348,6 +355,7 @@ router.post('/api/users/lookup', (req, res) => {
 // ── Admin middleware ──────────────────────────────────────────────────────────
 
 function guardAdmin(req, res, next) {
+  if (isOwner(req)) { req.adminPhone = 'owner'; req.adminRole = 'root'; return next(); }
   const h = req.headers.authorization || '';
   if (!h.startsWith('Bearer ')) return res.status(401).json({ error: 'login required' });
   const payload = verifyToken(h.slice(7));

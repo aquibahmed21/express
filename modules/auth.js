@@ -22,6 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { promisify } = require('util');
 const { FAMILY_DIR, exists, atomicWrite } = require('./storage');
+const { isOwner } = require('./owner');
 
 const scrypt = promisify(crypto.scrypt);
 const AUTH_FILE = path.join(FAMILY_DIR, 'auth.json');
@@ -136,6 +137,8 @@ const bearer = (req, allowQuery) => {
  */
 function guard(minRole, { allowQueryToken = false } = {}) {
   return (req, res, next) => {
+    // The host phone's own management API acts as root (see owner.js).
+    if (isOwner(req)) { req.auth = { role: 'root', family: null, userId: null, label: 'Owner' }; return next(); }
     const a = readToken(bearer(req, allowQueryToken));
     if (!a) return void res.status(401).json({ error: 'login required' });
     if (RANK[a.role] < RANK[minRole]) return void res.status(403).json({ error: 'your role cannot do this' });
@@ -194,6 +197,17 @@ router.post('/auth/login', ah(async (req, res) => {
 router.get('/auth/me', guard('viewer'), (req, res) => {
   res.json({ ...req.auth, familyName: req.auth.family ? db.families[req.auth.family]?.name : null });
 });
+
+/** Set a new root PIN without knowing the old one (host phone / owner only). Old root logins stop working. */
+router.patch('/owner/root-pin', guard('root'), ah(async (req, res) => {
+  if (!db) throw fail(503, 'auth not set up');
+  const pin = String(req.body?.pin ?? '');
+  if (!PIN_RE.test(pin)) throw fail(400, 'PIN must be 4-12 digits');
+  Object.assign(db.root, await hashPin(pin));
+  db.root.v += 1;
+  await save();
+  res.json({ message: 'root PIN changed' });
+}));
 
 router.post('/auth/change-pin', guard('viewer'), ah(async (req, res) => {
   const { current, pin } = req.body || {};
