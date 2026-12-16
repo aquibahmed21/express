@@ -62,7 +62,7 @@ family/<id>/photos/<file>
 ```
 
 **Login:** `POST /auth/login {id, pin}` where `id` is a family id or `root`. It returns a signed token
-(30 days) to send as `Authorization: Bearer <token>`. 10 wrong tries from one address, or 25 for one id,
+(3 days) to send as `Authorization: Bearer <token>`. 10 wrong tries from one address, or 25 for one id,
 lock further tries for a few minutes. Changing a PIN or role ends that account's tokens.
 
 **Roles:** `viewer` reads, `writer` also edits the tree and photos, `admin` also manages that family's PINs,
@@ -70,6 +70,7 @@ lock further tries for a few minutes. Changing a PIN or role ends that account's
 
 | Route | Who |
 |---|---|
+| `GET /public/families`, `GET /public/family/:id` | none (read-only; full tree, no privacy rules for now) |
 | `GET /families`, `POST /families {id,name,adminPin}`, `DELETE /family/:id` | root |
 | `GET /family/:id`, `GET /family/:id/photos[/file]` | viewer+ |
 | `POST /family/:id`, `POST /family/:id/photos[?name=]`, `DELETE /family/:id/photos/:file` | writer+ |
@@ -81,7 +82,7 @@ PINs are 4-12 digits. A family always keeps at least one admin.
 **First setup:** create `auth.json` once (PINs go in through the environment; only hashes are written):
 
 ```bash
-ROOT_PIN=... FAMILIES="sc_majid:822474" node scripts/seed-auth.js family/auth.json
+ROOT_PIN=... FAMILIES="sc_majid:<PIN>" node scripts/seed-auth.js family/auth.json
 ```
 
 or start once with `ROOT_PIN=...` to create it with only the root account, then create families as root.

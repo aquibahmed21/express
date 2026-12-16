@@ -10,7 +10,7 @@
  *
  * Login: POST /auth/login { id, pin }  (id is a family id, or "root")  ->  { token, role, family, label }
  * Send the token as `Authorization: Bearer <token>` (photos may also use ?token= for <img> tags).
- * Tokens are signed (HMAC) and expire after 30 days; changing a PIN or role invalidates its tokens.
+ * Tokens are signed (HMAC) and expire after 3 days; changing a PIN or role invalidates its tokens.
  *
  * Routes here:  POST /auth/login   GET /auth/me   POST /auth/change-pin
  *               GET|POST /family/:id/users   PATCH|DELETE /family/:id/users/:uid
@@ -30,7 +30,7 @@ const FAMILY_ROLES = ['viewer', 'writer', 'admin'];
 const PIN_RE = /^[0-9]{4,12}$/;
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MAX_USERS = 20;
-const TOKEN_DAYS = 30;
+const TOKEN_DAYS = 3;
 
 let db = null;
 

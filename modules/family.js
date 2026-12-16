@@ -5,7 +5,10 @@
  *   family/<id>/photos/<file>   that family's profile pictures
  *   family/auth.json            PIN hashes and roles (see auth.js)
  *
- * Every route needs a login token (see auth.js). Roles: viewer < writer < admin < root.
+ * Every route needs a login token (see auth.js), except the two /public routes below.
+ * Roles: viewer < writer < admin < root.
+ *   GET    /public/families                none    -> [{ id, name }]  (names only; for the read-only family chooser)
+ *   GET    /public/family/:id              none    -> the full tree (no privacy rules for now)
  *   GET    /families                       root    -> [{ id, name, users, photos, updated }]
  *   POST   /families                       root    { id, name?, adminPin, adminLabel? } create a family
  *   DELETE /family/:id                     root    delete the family, its pictures and its PINs
@@ -72,6 +75,20 @@ async function readDoc(id) {
 
 const jsonBody = express.json({ limit: MAX_JSON_BYTES });
 const validDoc = (d) => !!d && typeof d === 'object';
+
+// ---- public, read-only view -----------------------------------------------------------------
+// No privacy rules for now: everybody, signed in or not, sees the full tree. Only editing needs a login.
+familyRouter.get('/public/families', ah(async (_req, res) => {
+  res.set('Cache-Control', 'public, max-age=60');
+  res.json(auth.familyList().map(f => ({ id: f.id, name: f.name })).sort((a, b) => a.name.localeCompare(b.name)));
+}));
+
+familyRouter.get('/public/family/:id', needFamily, ah(async (req, res) => {
+  let doc = {};
+  try { doc = JSON.parse((await readDoc(req.params.id)) ?? '{}'); } catch { /* unreadable file: show nothing */ }
+  res.set('Cache-Control', 'no-store');
+  res.json(doc);
+}));
 
 familyRouter.get('/families', auth.guard('root'), ah(async (_req, res) => {
   const list = await Promise.all(auth.familyList().map(async f => ({
