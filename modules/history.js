@@ -104,6 +104,11 @@ function cleanFile(f) {
   return { id: str(f.id, 64), name: str(f.name, 120), size: Number(f.size) || 0, mime: str(f.mime, 100), ...(typeof f.serverId === 'string' ? { serverId: str(f.serverId, 80) } : {}) };
 }
 
+function cleanLoc(l) {
+  if (!l || typeof l.lat !== 'number' || typeof l.lng !== 'number' || Math.abs(l.lat) > 90 || Math.abs(l.lng) > 180) return undefined;
+  return { lat: l.lat, lng: l.lng, ...(typeof l.acc === 'number' ? { acc: l.acc } : {}), at: Number(l.at) || Date.now(), until: Number(l.until) || 0 };
+}
+
 /**
  * File one relayed chat message. `fromPhone` is the authenticated sender, `targetDeviceId` the inbox it
  * was published to. Returns { ev, peer } when stored, else null.
@@ -122,7 +127,8 @@ function record(fromPhone, targetDeviceId, message) {
         const id = str(message.messageId, 80);
         const text = str(p.text, MAX_TEXT).trim();
         const file = cleanFile(p.file);
-        if (!id || (!text && !file)) return null;
+        const loc = cleanLoc(p.loc);
+        if (!id || (!text && !file && !loc)) return null;
         const dup = `${key}:${id}`;
         if (recent.has(dup)) return null;
         recent.add(dup);
@@ -130,7 +136,7 @@ function record(fromPhone, targetDeviceId, message) {
         const r = p.replyTo;
         const name = str(message.senderName, 60);
         if (name) names.set(fromPhone, name);
-        ev = { k: 'msg', id, from: fromPhone, to, name, text, ts: Number(p.sentAt) || Number(message.timestamp) || Date.now(), ...(file ? { file } : {}), ...(r && typeof r.messageId === 'string' ? { replyTo: { messageId: str(r.messageId, 80), name: str(r.name, 60), text: str(r.text, 120) } } : {}) };
+        ev = { k: 'msg', id, from: fromPhone, to, name, text, ts: Number(p.sentAt) || Number(message.timestamp) || Date.now(), ...(file ? { file } : {}), ...(loc ? { loc } : {}), ...(r && typeof r.messageId === 'string' ? { replyTo: { messageId: str(r.messageId, 80), name: str(r.name, 60), text: str(r.text, 120) } } : {}) };
         break;
       }
       case 'dm-edit': ev = { k: 'edit', id: str(p.messageId, 80), by: fromPhone, text: str(p.text, MAX_TEXT).trim() }; if (!ev.id || !ev.text) return null; break;

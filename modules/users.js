@@ -484,4 +484,12 @@ router.get('/api/ice-servers', async (req, res) => {
   res.json({ iceServers: FREE_STUN });
 });
 
-module.exports = { usersRouter: router, loadUsers, verifyToken, setOnlinePhones };
+/** Display name of an account (for reminders etc.), or the phone when unknown. */
+function userName(phone) {
+  try { return db.prepare('SELECT phone, name, role, blocked FROM users WHERE phone = ?').get(phone)?.name || phone; } catch { return phone; }
+}
+function userCount() {
+  try { return db.prepare('SELECT phone, name, role, blocked, created_at FROM users').all().length; } catch { return 0; }
+}
+
+module.exports = { usersRouter: router, loadUsers, verifyToken, setOnlinePhones, guardAdmin, userName, userCount };

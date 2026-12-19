@@ -8,6 +8,8 @@ const { usersRouter, loadUsers, verifyToken, setOnlinePhones } = require('./modu
 const { setupSignaling, onlinePhones } = require('./modules/signaling');
 const { setupFiles, filesHttpRouter } = require('./modules/files');
 const { historyRouter } = require('./modules/history');
+const { scheduleRouter, startScheduler } = require('./modules/schedule');
+const { adminToolsRouter } = require('./modules/admin-tools');
 
 const app = express();
 const server = http.createServer(app);
@@ -26,6 +28,8 @@ app.use(express.json());
 app.use(authRouter);
 app.use(usersRouter);
 app.use(historyRouter(verifyToken));
+app.use(scheduleRouter(verifyToken));
+app.use(adminToolsRouter(onlinePhones));
 app.use(filesHttpRouter(verifyToken));
 
 app.get('/', (req, res) => {
@@ -46,7 +50,8 @@ async function start() {
     initFamilyStorage().catch(e => console.error('family storage init failed:', e.message)),
     loadUsers().catch(e => console.error('users load failed:', e.message)),
   ]);
-  setupSignaling(server, verifyToken);
+  const io = setupSignaling(server, verifyToken);
+  startScheduler(io, onlinePhones);
   setupFiles(server, verifyToken);
   setOnlinePhones(onlinePhones);
   server.listen(PORT, '0.0.0.0', () => {

@@ -182,6 +182,14 @@ async function notify(deviceId, envelope) {
       }),
     };
   }
+  else if (envelope.messageType === 'scheduled-call') {
+    const pl = envelope.payload || {};
+    data = {
+      type: 'message', tag: `sched-${pl.id}-${pl.phase}`,
+      title: pl.title || 'Scheduled call', body: pl.body || '',
+      data: JSON.stringify({ kind: 'chat-message', senderId: envelope.senderId, senderName: from, roomId: 'voip', roomName: 'voip', timestamp: Date.now(), text: pl.body || '' }),
+    };
+  }
   if (!data) return 'skipped';
   try {
     return (await sendData(deviceId, data)) ? 'sent' : (tokens.has(deviceId) ? 'failed' : 'no-token');
