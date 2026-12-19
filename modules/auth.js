@@ -100,7 +100,7 @@ function readToken(token) {
   if (p.r === 'root') return p.v === db.root.v ? { role: 'root', family: null, userId: null, label: 'Root' } : null;
   const user = db.families[p.f]?.users.find(u => u.id === p.u);
   if (!user || user.v !== p.v) return null;     // PIN or role changed, or user removed
-  return { role: user.role, family: p.f, userId: user.id, label: user.label };
+  return { role: user.role, family: p.f, userId: user.id, label: user.label, branch: Number.isInteger(user.branch) ? user.branch : null };
 }
 
 const tokenFor = (role, family, user) => role === 'root' ? makeToken({ r: 'root', v: db.root.v }) : makeToken({ r: 'u', f: family, u: user.id, v: user.v });
@@ -190,7 +190,8 @@ router.post('/auth/login', ah(async (req, res) => {
   res.json({
     token: tokenFor(match.role, id, match.user), role: match.role,
     family: match.role === 'root' ? null : id, familyName: match.role === 'root' ? null : db.families[id].name,
-    label: match.user?.label || 'Root'
+    label: match.user?.label || 'Root',
+    branch: Number.isInteger(match.user?.branch) ? match.user.branch : null
   });
 }));
 
@@ -227,7 +228,9 @@ async function assertPinFree(family, pin, exceptUserId) {
   for (const u of db.families[family].users) if (u.id !== exceptUserId && await pinMatches(u, pin)) throw fail(409, 'that PIN is already used in this family');
 }
 
-const publicUser = u => ({ id: u.id, label: u.label, role: u.role });
+const publicUser = u => ({ id: u.id, label: u.label, role: u.role, branch: Number.isInteger(u.branch) ? u.branch : null });
+/** A branch is the serial number of one person: a writer with a branch may only change that person's descendants. */
+const readBranch = (v) => (v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
 
 router.get('/family/:id/users', guard('admin'), (req, res) => {
   if (!hasFamily(req.params.id)) throw fail(404, 'family not found');
@@ -242,7 +245,11 @@ router.post('/family/:id/users', guard('admin'), ah(async (req, res) => {
   if (!PIN_RE.test(String(pin ?? ''))) throw fail(400, 'PIN must be 4-12 digits');
   if (fam.users.length >= MAX_USERS) throw fail(409, `at most ${MAX_USERS} PINs per family`);
   await assertPinFree(req.params.id, String(pin));
+  const branch = readBranch(req.body?.branch);
+  if (branch === undefined) throw fail(400, 'branch must be the serial number of a person');
+  if (branch !== null && role !== 'writer') throw fail(400, 'only a writer can be limited to a branch');
   const u = { id: crypto.randomBytes(3).toString('hex'), label: String(label || role).slice(0, 40), role, v: 1, ...(await hashPin(String(pin))) };
+  if (branch !== null) u.branch = branch;
   fam.users.push(u);
   await save();
   res.status(201).json(publicUser(u));
@@ -264,7 +271,15 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
     h = await hashPin(String(pin));
   }
   if (label !== undefined) u.label = String(label).slice(0, 40);
-  if (role !== undefined && role !== u.role) { u.role = role; u.v += 1; }
+  if (req.body?.branch !== undefined)
+  {
+    const b = readBranch(req.body.branch);
+    if (b === undefined) throw fail(400, 'branch must be the serial number of a person');
+    if (b !== null && (role ?? u.role) !== 'writer') throw fail(400, 'only a writer can be limited to a branch');
+    if (b === null) delete u.branch; else u.branch = b;
+    u.v += 1;           // the person signs in again and picks up the new limit
+  }
+  if (role !== undefined && role !== u.role) { u.role = role; if (role !== 'writer') delete u.branch; u.v += 1; }
   if (h) { Object.assign(u, h); u.v += 1; }
   await save();
   res.json(publicUser(u));

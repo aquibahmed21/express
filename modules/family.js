@@ -176,8 +176,47 @@ async function writeDoc(id, doc, who, note) {
   await atomicWrite(jsonPath(id), JSON.stringify(doc, null, 2));
 }
 
+// ---- branch editors: a writer limited to one person's descendants --------------------------------
+/** serial -> { fields, kids, spouses, inBranch } for every person of a tree. */
+function indexBranch(doc, branch) {
+  const map = new Map();
+  const walk = (p, inside, depth = 0) => {
+    if (!p || typeof p !== 'object' || depth > 80) return;
+    const { spouses, children, ...fields } = p;
+    const here = inside || (fields.serial != null && Number(fields.serial) === branch);
+    const sp = Array.isArray(spouses) ? spouses.filter(x => x && typeof x === 'object') : [];
+    const ch = Array.isArray(children) ? children.filter(x => x && typeof x === 'object') : [];
+    if (fields.serial != null) map.set(String(fields.serial), { fields: JSON.stringify(fields), kids: ch.map(c => c.serial).join(','), spouses: sp.map(s => s.serial).join(','), inBranch: here });
+    sp.forEach(s => walk(s, here, depth + 1));
+    ch.forEach(c => walk(c, here, depth + 1));
+  };
+  walk(doc?.rootPerson, false);
+  return map;
+}
+
+/** null when the change stays inside the branch, otherwise a sentence saying why not. */
+function branchViolation(before, after, branch) {
+  const strip = (d) => { const { rootPerson, date, ...rest } = d || {}; return JSON.stringify(rest); };
+  if (strip(before) !== strip(after)) return 'a branch editor cannot change family-wide information';
+  const a = indexBranch(before, branch), b = indexBranch(after, branch);
+  if (![...a.values()].some(v => v.inBranch)) return 'your branch was not found in the tree';
+  for (const serial of new Set([...a.keys(), ...b.keys()])) {
+    const x = a.get(serial), y = b.get(serial);
+    if (!x || !y) { if (!(x || y).inBranch) return 'you can only add or remove people inside your own branch'; continue; }
+    if (x.inBranch !== y.inBranch) return 'you cannot move people into or out of your branch';
+    if (!x.inBranch && (x.fields !== y.fields || x.kids !== y.kids || x.spouses !== y.spouses)) return 'you can only change people inside your own branch';
+  }
+  return null;
+}
+
 familyRouter.post('/family/:id', auth.guard('writer'), needFamily, jsonBody, ah(async (req, res) => {
   if (!validDoc(req.body)) return void res.status(400).json({ error: 'JSON object or array required' });
+  if (req.auth.role === 'writer' && req.auth.branch != null) {
+    let before = {};
+    try { before = JSON.parse((await readDoc(req.params.id)) ?? '{}'); } catch { /* unreadable: treated as empty */ }
+    const why = branchViolation(before, req.body, req.auth.branch);
+    if (why) return void res.status(403).json({ error: why });
+  }
   await writeDoc(req.params.id, req.body, req.auth);
   res.json({ message: 'family updated', id: req.params.id });
 }));
@@ -202,6 +241,21 @@ familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needF
   const doc = { ...snap.doc, date: Date.now() };   // newer date, so open pages take the restored tree
   await writeDoc(req.params.id, doc, req.auth, `before restoring the version of ${new Date(snap.at).toISOString().slice(0, 16).replace('T', ' ')}`);
   res.json({ message: 'restored', id: req.params.id });
+}));
+
+// ---- what's new: a short public feed of recent changes (what changed and when, never who) ---------
+familyRouter.get('/public/family/:id/changes', needFamily, ah(async (req, res) => {
+  const names = (await fs.readdir(historyDir(req.params.id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort().reverse().slice(0, 40);
+  const out = [];
+  for (const n of names) {
+    try {
+      const { at, summary } = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), n), 'utf-8'));
+      if (!summary || /no visible change/.test(summary)) continue;
+      out.push({ at, text: /^before restoring/.test(summary) ? 'An earlier version of the tree was brought back' : String(summary).slice(0, 200) });
+    } catch { /* unreadable snapshot: skip */ }
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json(out.slice(0, 25));
 }));
 
 // ---- suggestions: visitors propose a correction, an admin approves it ------------------------------

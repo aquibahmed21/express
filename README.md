@@ -71,13 +71,15 @@ lock further tries for a few minutes. Changing a PIN or role ends that account's
 | Route | Who |
 |---|---|
 | `GET /public/families`, `GET /public/family/:id` | none (read-only; the full tree, no privacy rules) |
+| `GET /public/family/:id/changes` | none (the "what's new" feed: what changed and when, never who) |
 | `POST /public/family/:id/suggestions` | none (a visitor proposes a correction; 6 per hour per address) |
 | `GET /family/:id/suggestions`, `POST /family/:id/suggestions/:sid/approve\|reject` | admin+ |
 | `GET /family/:id/history`, `POST /family/:id/history/:hid/restore` | admin+ (every save keeps the version it replaced, last 40) |
 | `GET /families`, `POST /families {id,name,adminPin}`, `DELETE /family/:id` | root |
 | `GET /family/:id`, `GET /family/:id/photos[/file]` | viewer+ |
 | `POST /family/:id`, `POST /family/:id/photos[?name=]`, `DELETE /family/:id/photos/:file` | writer+ |
-| `GET/POST /family/:id/users`, `PATCH/DELETE /family/:id/users/:uid` | admin+ |
+| `GET/POST /family/:id/users`, `PATCH/DELETE /family/:id/users/:uid` | admin+ (a writer may get `branch`: the serial of one person, and then can only change that person's descendants; the server rejects anything else with 403) |
+| Branch editor from the command line | `node scripts/add-branch-editor.js family/auth.json <family> "<label>" <PIN> <serial>` (stop the server first) |
 | `GET /auth/me`, `POST /auth/change-pin {current,pin}` | any account |
 
 PINs are 4-12 digits. A family always keeps at least one admin.
