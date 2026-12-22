@@ -10,7 +10,8 @@
  *   GET    /public/families                none    -> [{ id, name }]  (names only; for the read-only family chooser)
  *   GET    /public/family/:id              none    -> the full tree (no privacy rules)
  *   GET    /families                       root    -> [{ id, name, users, photos, updated }]
- *   POST   /families                       root    { id, name?, adminPin, adminLabel? } create a family
+ *   POST   /families                       root    { name, id?, adminPin?, adminLabel? } create a family (a name is enough)
+ *   PATCH  /family/:id                     root    { name } rename a family
  *   DELETE /family/:id                     root    delete the family, its pictures and its PINs
  *   GET    /family/:id                     viewer  -> that family's JSON
  *   POST   /family/:id                     writer  replace the JSON (the family must already exist)
@@ -113,7 +114,10 @@ familyRouter.get('/families', auth.guard('root'), ah(async (_req, res) => {
 familyRouter.post('/families', auth.guard('root'), express.json({ limit: '10kb' }), ah(async (req, res) => {
   const { id, name, adminPin, adminLabel } = req.body || {};
   if (auth.familyList().length >= MAX_FAMILIES) return void res.status(409).json({ error: `family limit reached (${MAX_FAMILIES})` });
-  const fid = String(id ?? '').toLowerCase();
+  // Name is enough: the id is made from it (or from `id` when given).
+  const slug = (v) => String(v ?? '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  let fid = slug(id) || slug(name);
+  if (!id && fid) for (let i = 2; auth.hasFamily(fid); i++) fid = slug(name).slice(0, 60) + '-' + i;
   await auth.addFamily(fid, name, String(adminPin ?? ''), adminLabel);
   await fs.mkdir(photosDir(fid), { recursive: true });
   if (!(await exists(jsonPath(fid)))) await atomicWrite(jsonPath(fid), '{}');
@@ -333,6 +337,11 @@ familyRouter.post('/family/:id/suggestions/:sid/:action', auth.guard('admin'), n
   }
   await atomicWrite(suggestionsPath(req.params.id), JSON.stringify(list.filter(x => x.id !== sid)));
   res.json({ message: action === 'approve' ? (applied ? 'applied' : 'removed (change it by hand)') : 'rejected', applied });
+}));
+
+familyRouter.patch('/family/:id', auth.guard('root'), needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => {
+  await auth.renameFamily(req.params.id, req.body?.name);
+  res.json({ message: 'family renamed' });
 }));
 
 familyRouter.delete('/family/:id', auth.guard('root'), needFamily, ah(async (req, res) => {

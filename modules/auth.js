@@ -156,10 +156,20 @@ async function addFamily(id, name, adminPin, label) {
   if (!db) throw Object.assign(new Error('auth not set up'), { status: 503 });
   if (!ID_RE.test(id) || id === 'photos' || id === 'root') throw Object.assign(new Error('invalid family id (lowercase letters, digits, - and _)'), { status: 400 });
   if (db.families[id]) throw Object.assign(new Error('family already exists'), { status: 409 });
-  if (!PIN_RE.test(adminPin)) throw Object.assign(new Error('PIN must be 4-12 digits'), { status: 400 });
-  const h = await hashPin(adminPin);
+  // A PIN is optional: a family can start as just a name (root manages it until an admin PIN is added).
+  const users = [];
+  if (adminPin) {
+    if (!PIN_RE.test(adminPin)) throw Object.assign(new Error('PIN must be 4-12 digits'), { status: 400 });
+    users.push({ id: crypto.randomBytes(3).toString('hex'), label: String(label || 'Admin').slice(0, 40), role: 'admin', v: 1, ...(await hashPin(adminPin)) });
+  }
   if (db.families[id]) throw Object.assign(new Error('family already exists'), { status: 409 });
-  db.families[id] = { name: String(name || id).slice(0, 80), users: [{ id: crypto.randomBytes(3).toString('hex'), label: String(label || 'Admin').slice(0, 40), role: 'admin', v: 1, ...h }] };
+  db.families[id] = { name: String(name || id).slice(0, 80), users };
+  await save();
+}
+async function renameFamily(id, name) {
+  const n = String(name ?? '').trim().slice(0, 80);
+  if (!n) throw Object.assign(new Error('name required'), { status: 400 });
+  db.families[id].name = n;
   await save();
 }
 async function removeFamily(id) { delete db.families[id]; await save(); }
@@ -295,4 +305,4 @@ router.delete('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   res.json({ message: 'removed' });
 }));
 
-module.exports = { authRouter: router, initAuth, guard, readToken, RANK, hasFamily, familyList, addFamily, removeFamily, buildDb };
+module.exports = { authRouter: router, initAuth, guard, readToken, RANK, hasFamily, familyList, addFamily, renameFamily, removeFamily, buildDb };
