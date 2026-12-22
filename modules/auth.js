@@ -187,7 +187,7 @@ router.post('/auth/login', ah(async (req, res) => {
   const wait = Math.max(byIp.wait(ipKey), byId.wait(idKey));
   if (wait) { res.set('Retry-After', String(wait)); throw fail(429, `too many wrong attempts - try again in ${wait}s`); }
 
-  let match = null;
+  let match = null, famId = id;
   if (id === 'root') {
     if (await pinMatches(db.root, pin)) match = { role: 'root' };
   } else if (db.families[id]) {
@@ -198,13 +198,18 @@ router.post('/auth/login', ah(async (req, res) => {
     if (found.length > 1) throw fail(409, 'name needed');
     if (found.length) match = { role: found[0].role, user: found[0] };
   } else {
-    await hashPin(pin, '00'.repeat(16));    // same cost as a real check, so unknown ids are not revealed by timing
+    // Not a family id: it may be a person's name (label). One match across all families signs that person in.
+    const hits = [];
+    for (const [fid, f] of Object.entries(db.families))
+      for (const u of f.users) if (u.label.toLowerCase() === id && await pinMatches(u, pin)) hits.push({ fid, u });
+    if (hits.length === 1) { famId = hits[0].fid; match = { role: hits[0].u.role, user: hits[0].u }; }
+    else await hashPin(pin, '00'.repeat(16));    // same cost as a real check, so unknown ids are not revealed by timing
   }
   if (!match) { byIp.fail(ipKey); byId.fail(idKey); throw fail(401, 'wrong family id or PIN'); }
   byIp.ok(ipKey); byId.ok(idKey);
   res.json({
-    token: tokenFor(match.role, id, match.user), role: match.role,
-    family: match.role === 'root' ? null : id, familyName: match.role === 'root' ? null : db.families[id].name,
+    token: tokenFor(match.role, famId, match.user), role: match.role,
+    family: match.role === 'root' ? null : famId, familyName: match.role === 'root' ? null : db.families[famId].name,
     label: match.user?.label || 'Root',
     branch: Number.isInteger(match.user?.branch) ? match.user.branch : null
   });
