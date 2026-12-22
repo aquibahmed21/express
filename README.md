@@ -70,9 +70,9 @@ lock further tries for a few minutes. Changing a PIN or role ends that account's
 
 | Route | Who |
 |---|---|
-| `GET /public/families`, `GET /public/family/:id` | none (read-only; the full tree, no privacy rules) |
+| `GET /public/families`, `GET /public/family/:id` | none (read-only; the full tree; phone, email and address are removed when the family hides them in `settings.contacts`) |
 | `GET /public/family/:id/changes` | none (the "what's new" feed: what changed and when, never who) |
-| `POST /public/family/:id/suggestions` | none (a visitor proposes a correction; 6 per hour per address) |
+| `POST /public/family/:id/suggestions` | none (a visitor proposes a correction; 6 per hour per address; 403 when the family switched suggestions off in `settings.features.suggest`) |
 | `GET /family/:id/suggestions`, `POST /family/:id/suggestions/:sid/approve\|reject` | admin+ |
 | `GET /family/:id/history`, `POST /family/:id/history/:hid/restore` | admin+ (every save keeps the version it replaced, last 40) |
 | `GET /families`, `POST /families {id,name,adminPin}`, `DELETE /family/:id` | root |

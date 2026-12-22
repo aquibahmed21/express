@@ -92,6 +92,12 @@ familyRouter.get('/public/family/:id', needFamily, ah(async (req, res) => {
   let doc = {};
   try { doc = JSON.parse((await readDoc(req.params.id)) ?? '{}'); } catch { /* unreadable file: show nothing */ }
   res.set('Cache-Control', 'no-store');
+  // The family can hide contact details from the public view (Settings > Family > Contact details).
+  const hide = ['phone', 'email', 'address'].filter(k => doc.settings?.contacts?.[k] === false);
+  if (hide.length) {
+    const strip = p => { if (!p || typeof p !== 'object') return; for (const k of hide) delete p[k]; (p.spouses || []).forEach(strip); (p.children || []).forEach(strip); };
+    strip(doc.rootPerson);
+  }
   res.json(doc);
 }));
 
@@ -276,6 +282,7 @@ const clip = (v, n) => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e
 
 familyRouter.post('/public/family/:id/suggestions', needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => {
   if (!rateOk(req.ip)) return void res.status(429).json({ error: 'too many suggestions, try again later' });
+  try { if (JSON.parse((await readDoc(req.params.id)) ?? '{}').settings?.features?.suggest === false) return void res.status(403).json({ error: 'suggestions are switched off' }); } catch { /* unreadable: carry on */ }
   const b = req.body || {};
   const field = Object.prototype.hasOwnProperty.call(SUGGEST_FIELDS, b.field) ? b.field : null;
   const serial = Number(b.serial);
