@@ -240,7 +240,7 @@ async function assertPinFree(family, pin, exceptUserId) {
 
 const publicUser = u => ({ id: u.id, label: u.label, role: u.role, branch: Number.isInteger(u.branch) ? u.branch : null });
 /** A branch is the serial number of one person: a writer with a branch may only change that person's descendants. */
-const readBranch = (v) => (v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
+const readBranch = (v) => (v === undefined || v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
 
 router.get('/family/:id/users', guard('admin'), (req, res) => {
   if (!hasFamily(req.params.id)) throw fail(404, 'family not found');
