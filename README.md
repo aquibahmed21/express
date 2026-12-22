@@ -78,7 +78,7 @@ lock further tries for a few minutes. Changing a PIN or role ends that account's
 | `GET /families`, `POST /families {id,name,adminPin}`, `DELETE /family/:id` | root |
 | `GET /family/:id`, `GET /family/:id/photos[/file]` | viewer+ |
 | `POST /family/:id`, `POST /family/:id/photos[?name=]`, `DELETE /family/:id/photos/:file` | writer+ |
-| `GET/POST /family/:id/users`, `PATCH/DELETE /family/:id/users/:uid` | admin+ (a writer may get `branch`: the serial of one person, and then can only change that person's descendants; the server rejects anything else with 403) |
+| `GET/POST /family/:id/users`, `PATCH/DELETE /family/:id/users/:uid` | admin+ (a writer may get `branch`: the serial of one person, and then can only change that person's descendants; the server rejects anything else with 403); `PATCH {disabled: true}` switches a person off: their sessions stop at once and a login answers 403 "Contact your admin"; the last enabled admin cannot be switched off) |
 | Branch editor from the command line | `node scripts/add-branch-editor.js family/auth.json <family> "<label>" <PIN> <serial>` (stop the server first) |
 | `GET /auth/me`, `POST /auth/change-pin {current,pin}` | any account |
 

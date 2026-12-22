@@ -99,7 +99,7 @@ function readToken(token) {
   if (!p || p.e < Date.now()) return null;
   if (p.r === 'root') return p.v === db.root.v ? { role: 'root', family: null, userId: null, label: 'Root' } : null;
   const user = db.families[p.f]?.users.find(u => u.id === p.u);
-  if (!user || user.v !== p.v) return null;     // PIN or role changed, or user removed
+  if (!user || user.disabled || user.v !== p.v) return null;     // PIN or role changed, switched off, or user removed
   return { role: user.role, family: p.f, userId: user.id, label: user.label, branch: Number.isInteger(user.branch) ? user.branch : null };
 }
 
@@ -206,6 +206,7 @@ router.post('/auth/login', ah(async (req, res) => {
     else await hashPin(pin, '00'.repeat(16));    // same cost as a real check, so unknown ids are not revealed by timing
   }
   if (!match) { byIp.fail(ipKey); byId.fail(idKey); throw fail(401, 'wrong family id or PIN'); }
+  if (match.user?.disabled) throw fail(403, 'Contact your admin');   // right PIN, but an admin switched this person off
   byIp.ok(ipKey); byId.ok(idKey);
   res.json({
     token: tokenFor(match.role, famId, match.user), role: match.role,
@@ -248,7 +249,7 @@ function assertNameFree(family, label, exceptUserId) {
   if (db.families[family].users.some(u => u.id !== exceptUserId && u.label.toLowerCase() === n)) throw fail(409, 'name already used');
 }
 
-const publicUser = u => ({ id: u.id, label: u.label, role: u.role, branch: Number.isInteger(u.branch) ? u.branch : null });
+const publicUser = u => ({ id: u.id, label: u.label, role: u.role, disabled: !!u.disabled, branch: Number.isInteger(u.branch) ? u.branch : null });
 /** A branch is the serial number of one person: a writer with a branch may only change that person's descendants. */
 const readBranch = (v) => (v === undefined || v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
 
@@ -288,6 +289,12 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   if (pin !== undefined) {
     if (!PIN_RE.test(String(pin))) throw fail(400, 'PIN must be 4-12 digits');
     h = await hashPin(String(pin));
+  }
+  if (req.body?.disabled !== undefined) {
+    const off = req.body.disabled === true;
+    if (off && !u.disabled && u.role === 'admin' && fam.users.filter(x => x.role === 'admin' && !x.disabled).length < 2) throw fail(409, 'a family needs at least one admin');
+    if (off) u.disabled = true; else delete u.disabled;
+    u.v += 1;           // an active session stops working at once
   }
   if (label !== undefined) { assertNameFree(req.params.id, String(label).slice(0, 40), u.id); u.label = String(label).slice(0, 40); }
   if (req.body?.branch !== undefined)
