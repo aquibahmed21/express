@@ -191,7 +191,12 @@ router.post('/auth/login', ah(async (req, res) => {
   if (id === 'root') {
     if (await pinMatches(db.root, pin)) match = { role: 'root' };
   } else if (db.families[id]) {
-    for (const u of db.families[id].users) if (await pinMatches(u, pin)) { match = { role: u.role, user: u }; break; }
+    // A PIN may be shared. Several matches need the person's name (their label) to tell them apart.
+    const who = String(req.body?.user ?? '').trim().toLowerCase();
+    const found = [];
+    for (const u of db.families[id].users) if ((!who || u.label.toLowerCase() === who) && await pinMatches(u, pin)) found.push(u);
+    if (found.length > 1) throw fail(409, 'name needed');
+    if (found.length) match = { role: found[0].role, user: found[0] };
   } else {
     await hashPin(pin, '00'.repeat(16));    // same cost as a real check, so unknown ids are not revealed by timing
   }
@@ -226,16 +231,16 @@ router.post('/auth/change-pin', guard('viewer'), ah(async (req, res) => {
   const a = req.auth;
   const rec = a.role === 'root' ? db.root : db.families[a.family].users.find(u => u.id === a.userId);
   if (!(await pinMatches(rec, String(current ?? '')))) throw fail(403, 'current PIN is wrong');
-  if (a.role !== 'root') await assertPinFree(a.family, String(pin), a.userId);
   Object.assign(rec, await hashPin(String(pin)));
   rec.v += 1;
   await save();
   res.json({ message: 'PIN changed', token: tokenFor(a.role, a.family, rec) });
 }));
 
-/** Two accounts of one family may not share a PIN, or login could not tell them apart. */
-async function assertPinFree(family, pin, exceptUserId) {
-  for (const u of db.families[family].users) if (u.id !== exceptUserId && await pinMatches(u, pin)) throw fail(409, 'that PIN is already used in this family');
+/** PINs may be shared, but names (labels) may not, so login can tell two people apart. */
+function assertNameFree(family, label, exceptUserId) {
+  const n = String(label).trim().toLowerCase();
+  if (db.families[family].users.some(u => u.id !== exceptUserId && u.label.toLowerCase() === n)) throw fail(409, 'name already used');
 }
 
 const publicUser = u => ({ id: u.id, label: u.label, role: u.role, branch: Number.isInteger(u.branch) ? u.branch : null });
@@ -254,7 +259,7 @@ router.post('/family/:id/users', guard('admin'), ah(async (req, res) => {
   if (!FAMILY_ROLES.includes(role)) throw fail(400, 'role must be admin, writer or viewer');
   if (!PIN_RE.test(String(pin ?? ''))) throw fail(400, 'PIN must be 4-12 digits');
   if (fam.users.length >= MAX_USERS) throw fail(409, `at most ${MAX_USERS} PINs per family`);
-  await assertPinFree(req.params.id, String(pin));
+  assertNameFree(req.params.id, String(label || role));
   const branch = readBranch(req.body?.branch);
   if (branch === undefined) throw fail(400, 'branch must be the serial number of a person');
   if (branch !== null && role !== 'writer') throw fail(400, 'only a writer can be limited to a branch');
@@ -277,10 +282,9 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   let h = null;
   if (pin !== undefined) {
     if (!PIN_RE.test(String(pin))) throw fail(400, 'PIN must be 4-12 digits');
-    await assertPinFree(req.params.id, String(pin), u.id);
     h = await hashPin(String(pin));
   }
-  if (label !== undefined) u.label = String(label).slice(0, 40);
+  if (label !== undefined) { assertNameFree(req.params.id, String(label).slice(0, 40), u.id); u.label = String(label).slice(0, 40); }
   if (req.body?.branch !== undefined)
   {
     const b = readBranch(req.body.branch);

@@ -61,7 +61,7 @@ family/<id>/family.json
 family/<id>/photos/<file>
 ```
 
-**Login:** `POST /auth/login {id, pin}` where `id` is a family id or `root`. It returns a signed token
+**Login:** `POST /auth/login {id, pin, user?}` where `id` is a family id or `root`. Several people in a family may share a PIN; their names (labels) are unique. If a PIN matches more than one person, login answers 409 "name needed" and the client resends with `user` (the name). It returns a signed token
 (3 days) to send as `Authorization: Bearer <token>`. 10 wrong tries from one address, or 25 for one id,
 lock further tries for a few minutes. Changing a PIN or role ends that account's tokens.
 
