@@ -48,7 +48,10 @@ const call = async (url, { as, method = 'GET', body } = {}) => {
   return { status: res.status, json: await res.json().catch(() => null) };
 };
 const login = async (who, pin) => (await call('/auth/login', { method: 'POST', body: { id: who === 'root' ? 'root' : 'demo', pin } })).json.token;
-const change = (as, ops, base = stored().date) => call('/family/demo/changes', { as, method: 'POST', body: { base, ops } });
+let batch = 0;
+const change = (as, ops, id = 'b' + ++batch) => call('/family/demo/changes', { as, method: 'POST', body: { id, ops } });
+/** A whole-tree save, as root or an admin do when they replace the tree. */
+const save = (as, body, base = stored().date) => call('/family/demo?base=' + base, { as, method: 'POST', body });
 const names = (doc) => { const out = []; const walk = (p) => { if (!p) return; out.push(p.name); (p.spouses || []).forEach(walk); (p.children || []).forEach(walk); }; walk(doc.rootPerson); return out.sort(); };
 const picture = (id, as) => fetch(`${URL_}/files/${id}?project=family${as ? '&token=' + tokens[as] : ''}`).then((r) => r.status);
 
@@ -97,20 +100,20 @@ test('reader: everyone public, no wives, no marital status; children of hidden p
 
 test('contact switches apply to readers', async () => {
   const doc = stored();
-  await call('/family/demo', { as: 'root', method: 'POST', body: { ...doc, settings: { contacts: { phone: false } } } });
+  await save('root', { ...doc, settings: { contacts: { phone: false } } });
   assert.ok(!JSON.stringify((await call('/family/demo', { as: 'viewer' })).json).includes('111'));
-  await call('/family/demo', { as: 'root', method: 'POST', body: doc });
+  await save('root', doc);
 });
 
 test('admin can only hide more from visitors', async () => {
   const doc = stored();
-  await call('/family/demo', { as: 'admin', method: 'POST', body: { ...doc, settings: { visitors: { photos: false } } } });
+  await save('admin', { ...doc, settings: { visitors: { photos: false } } });
   assert.ok(!JSON.stringify((await call('/public/family/demo')).json).includes(pic('a')));
-  await call('/family/demo', { as: 'admin', method: 'POST', body: { ...doc, settings: { visitors: { tree: false } } } });
+  await save('admin', { ...doc, settings: { visitors: { tree: false } } });
   const { json } = await call('/public/family/demo');
   assert.equal(json.rootPerson, undefined);
   assert.equal(json.closed, true);
-  await call('/family/demo', { as: 'root', method: 'POST', body: doc });
+  await save('root', doc);
 });
 
 test('writer sees all but private, and learns their own family', async () => {
@@ -160,7 +163,8 @@ test('writer is refused outside their family, for marks, whole trees and stale c
     [{ op: 'delete', serial: 5 }],
   ]) assert.equal((await change('writer', ops)).status, 403 + (ops[0].op === 'link' ? -3 : 0), JSON.stringify(ops));
   assert.equal((await change('loose', [{ op: 'edit', serial: 3, set: { name: 'x' } }])).status, 403);
-  assert.equal((await change('writer', [], 1)).status, 409);
+  assert.equal((await save('admin', stored(), 1)).status, 409);
+  assert.equal((await call('/family/demo', { as: 'admin', method: 'POST', body: stored() })).status, 409, 'a save must name its version');
   assert.equal((await call('/family/demo', { as: 'writer', method: 'POST', body: { rootPerson: null } })).status, 403);
   assert.equal((await change('viewer', [])).status, 403);
   assert.equal(JSON.stringify(stored()), before);
@@ -181,14 +185,14 @@ test('delete and unlink wait for an admin', async () => {
 
 test('admin limits: cannot empty the tree, can rename', async () => {
   const { rootPerson, ...rest } = stored();
-  assert.equal((await call('/family/demo', { as: 'admin', method: 'POST', body: rest })).status, 403);
+  assert.equal((await save('admin', rest)).status, 403);
   assert.equal((await call('/family/demo', { as: 'admin', method: 'PATCH', body: { name: 'Demo Two' } })).status, 200);
 });
 
 test('a hidden top person leaves an unnamed card', async () => {
   const doc = stored();
   doc.rootPerson.mark = 'private';
-  await call('/family/demo', { as: 'root', method: 'POST', body: doc });
+  await save('root', doc);
   const { json } = await call('/family/demo', { as: 'viewer' });
   assert.equal(json.rootPerson.name, 'Private');
   assert.ok(!JSON.stringify(json).includes('Elder'));
@@ -198,4 +202,73 @@ test('visitors get no change feed and cannot suggest on people they cannot see',
   assert.deepEqual((await call('/public/family/demo/changes')).json, []);
   assert.ok(!/\(/.test(JSON.stringify((await call('/public/family/demo/changes', { as: 'viewer' })).json)), 'no names below admin');
   assert.equal((await call('/public/family/demo/suggestions', { method: 'POST', body: { serial: 12, field: 'name', value: 'x' } })).status, 404);
+});
+
+// ---- several people at once -----------------------------------------------------------------
+const at = (serial) => { let hit; const walk = (p) => { if (!p) return; if (p.serial === serial) hit = p; (p.spouses || []).forEach(walk); (p.children || []).forEach(walk); }; walk(stored().rootPerson); return hit; };
+const edit = (serial, field, value, was) => ({ op: 'edit', serial, set: { [field]: value }, unset: [], was: was === undefined ? {} : { [field]: was } });
+const branch = (serial) => { const out = []; const walk = (p) => { const { spouses, children, ...own } = p; out.push(own); (spouses || []).forEach(walk); (children || []).forEach(walk); }; walk(at(serial)); return out; };
+
+test('edits to different fields and people all survive, without any reload', async () => {
+  const [a, b] = await Promise.all([
+    change('admin', [edit(3, 'religion', 'x')]),
+    change('root', [edit(3, 'notes', 'y'), edit(5, 'notes', 'z', at(5).notes)]),
+  ]);
+  assert.deepEqual([a.json.conflicts, b.json.conflicts], [[], []]);
+  assert.deepEqual([at(3).religion, at(3).notes, at(5).notes], ['x', 'y', 'z']);
+});
+
+test('the same field: the second one is asked, nothing is overwritten', async () => {
+  await change('admin', [edit(5, 'email', 'first@x')]);
+  const res = await change('root', [edit(5, 'email', 'second@x'), edit(5, 'religion', 'r')]);
+  assert.equal(at(5).email, 'first@x');
+  assert.equal(at(5).religion, 'r', 'the rest of the batch still goes in');
+  assert.deepEqual([res.json.conflicts[0].field, res.json.conflicts[0].theirs], ['email', 'first@x']);
+  await change('root', [edit(5, 'email', 'second@x', 'first@x')]);        // "keep mine"
+  assert.equal(at(5).email, 'second@x');
+});
+
+test('sending a batch twice adds the person once', async () => {
+  const ops = [{ op: 'add', parent: 5, rel: 'child', person: { serial: 500, name: 'Once', gender: 'Male' } }];
+  const first = await change('admin', ops, 'same-id');
+  const again = await change('admin', ops, 'same-id');
+  assert.deepEqual(again.json.ids, first.json.ids);
+  assert.equal(JSON.stringify(stored()).split('"Once"').length, 2);
+});
+
+test('pictures added by two people are both kept', async () => {
+  await change('admin', [{ op: 'edit', serial: 5, set: { photos: ['one'] }, was: {} }]);
+  await change('root', [{ op: 'edit', serial: 5, set: { photos: ['two'] }, was: {} }]);
+  assert.deepEqual(at(5).photos, ['one', 'two']);
+});
+
+test('deleting a branch somebody else just changed asks first', async () => {
+  const was = branch(5);
+  await change('admin', [edit(5, 'address', 'new place', at(5).address)]);
+  const res = await change('root', [{ op: 'delete', serial: 5, was }]);
+  assert.equal(res.json.conflicts[0].kind, 'changed');
+  assert.ok(at(5));
+  await change('root', [{ op: 'delete', serial: 5, was, force: true }]);
+  assert.equal(at(5), undefined);
+});
+
+test('editing somebody who was deleted comes back as a conflict', async () => {
+  const res = await change('admin', [edit(5, 'notes', 'late')]);
+  assert.equal(res.json.conflicts[0].kind, 'gone');
+});
+
+test('family settings and events merge one by one', async () => {
+  await Promise.all([
+    change('admin', [{ op: 'doc', path: ['settings', 'features', 'stats'], value: false }, { op: 'event', id: 'n1', value: { id: 'n1', title: 'One' }, was: null }]),
+    change('root', [{ op: 'doc', path: ['settings', 'contacts', 'email'], value: false }, { op: 'event', id: 'n2', value: { id: 'n2', title: 'Two' }, was: null }]),
+  ]);
+  const doc = stored();
+  assert.deepEqual([doc.settings.features.stats, doc.settings.contacts.email], [false, false]);
+  assert.ok(['n1', 'n2'].every((id) => doc.events.some((e) => e.id === id)));
+  assert.equal((await change('writer', [{ op: 'doc', path: ['familyName'], value: 'x' }])).status, 403);
+});
+
+test('only a newer version is sent back to a page that asks', async () => {
+  assert.equal((await fetch(`${URL_}/family/demo?since=${stored().date}`, { headers: { Authorization: 'Bearer ' + tokens.admin } })).status, 204);
+  assert.equal((await fetch(`${URL_}/family/demo?since=1`, { headers: { Authorization: 'Bearer ' + tokens.admin } })).status, 200);
 });

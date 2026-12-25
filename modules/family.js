@@ -15,7 +15,7 @@
  *   DELETE /family/:id                     root    delete the family, its pictures and its PINs
  *   GET    /family/:id                     viewer  -> that family's tree, cut to the caller's role
  *   POST   /family/:id                     admin   replace the JSON (only root may remove the tree)
- *   POST   /family/:id/changes             writer  { base, ops } changes inside the writer's own family
+ *   POST   /family/:id/changes             writer  { id, ops } merge changes into the tree (see changes.js)
  *   POST   /public/family/:id/suggestions  none    { serial, field, value, note?, from? } suggest a correction (rate limited)
  *   GET    /family/:id/suggestions         admin   -> pending suggestions
  *   POST   /family/:id/suggestions/:sid/approve|reject   admin   apply or drop one
@@ -157,12 +157,14 @@ familyRouter.post('/families', auth.guard('root'), express.json({ limit: '10kb' 
 
 familyRouter.get('/family/:id', auth.guard('viewer'), needFamily, ah(async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  if (['admin', 'root'].includes(req.auth.role)) return void res.type('application/json').send((await readDoc(req.params.id)) ?? '{}');
-  res.json(viewFor(await loadDoc(req.params.id), req.auth));
+  const doc = await loadDoc(req.params.id);
+  // a page that already has this version only asks whether there is a newer one
+  if (req.query.since !== undefined && Number(req.query.since) === Number(doc.date || 0)) return void res.status(204).end();
+  res.json(viewFor(doc, req.auth));
 }));
 
 // ---- history: every save keeps the version it replaced -------------------------------------------
-const MAX_HISTORY = Number(process.env.FAMILY_HISTORY_MAX || 40);
+const MAX_HISTORY = Number(process.env.FAMILY_HISTORY_MAX || 200);
 const MAX_SUGGESTIONS = 200;
 const historyDir = (id) => path.join(FAMILY_DIR, id, 'history');
 const suggestionsPath = (id) => path.join(FAMILY_DIR, id, 'suggestions.json');
@@ -236,7 +238,7 @@ familyRouter.post('/family/:id', auth.guard('writer'), needFamily, jsonBody, ah(
   await withLock(req.params.id, async () => {
     const before = await loadDoc(req.params.id);
     const base = req.query.base;
-    if (base !== undefined && Number(base) !== Number(before.date || 0)) return void res.status(409).json({ error: 'changed elsewhere' });
+    if (base === undefined || Number(base) !== Number(before.date || 0)) return void res.status(409).json({ error: 'changed elsewhere' });
     if (req.auth.role !== 'root' && before.rootPerson && !req.body.rootPerson) return void res.status(403).json({ error: 'only root can delete the tree' });
     const { _scope, closed, ...doc } = req.body;
     await writeDoc(req.params.id, doc, req.auth);
@@ -244,24 +246,49 @@ familyRouter.post('/family/:id', auth.guard('writer'), needFamily, jsonBody, ah(
   });
 }));
 
+/** Batches already merged, so that sending one again (the answer got lost) does not apply it twice. */
+const appliedPath = (id) => path.join(FAMILY_DIR, id, 'applied.json');
+const MAX_APPLIED = 500;
+
+async function readApplied(id) {
+  try { const a = JSON.parse(await fs.readFile(appliedPath(id), 'utf-8')); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+
+/** What each conflict is about, told only as far as the caller may see. */
+function explain(conflicts, view) {
+  const people = indexTree(view);
+  return conflicts.map((c) => {
+    const person = c.serial == null ? null : people.get(c.serial)?.person;
+    const theirs = c.field === 'event' ? (view.events || []).find((e) => e.id === c.id)
+      : c.serial == null ? c.field?.split('.').reduce((at, k) => at?.[k], view)
+        : c.field ? person?.[c.field] : undefined;
+    return { ...c, name: String(person?.name || '').slice(0, 80), theirs };
+  });
+}
+
 familyRouter.post('/family/:id/changes', auth.guard('writer'), needFamily, jsonBody, ah(async (req, res) => {
   const id = req.params.id;
+  const batch = String(req.body?.id || '').slice(0, 64);
+  if (!batch) return void res.status(400).json({ error: 'bad changes' });
+  const owner = `${req.auth.role}|${req.auth.userId ?? ''}|${batch}`;
   await withLock(id, async () => {
     const before = await loadDoc(id);
-    if (Number(req.body?.base) !== Number(before.date || 0)) return void res.status(409).json({ error: 'changed elsewhere' });
+    const applied = await readApplied(id);
+    const done = applied.find((x) => x.key === owner);
+    if (done) return void res.json({ ...done.result, date: before.date || 0, doc: viewFor(before, req.auth) });
     if (!before.rootPerson) return void res.status(409).json({ error: 'no tree yet' });
-    const { doc, requests, ids } = applyOps(before, req.body?.ops, req.auth.role === 'writer' ? req.auth.person : before.rootPerson.serial);
+    const { doc, requests, ids, conflicts } = applyOps(before, req.body?.ops, req.auth);
+    const inbox = requests.length ? await readSuggestions(id) : [];
+    if (inbox.length + requests.length > MAX_SUGGESTIONS) return void res.status(429).json({ error: 'the inbox is full, please try later' });
     let after = before;
     if (JSON.stringify(doc) !== JSON.stringify(before)) {
-      after = { ...doc, date: Date.now() };
+      after = { ...doc, date: Math.max(Date.now(), Number(before.date || 0) + 1) };
       await writeDoc(id, after, req.auth);
     }
     if (requests.length) {
-      const inbox = await readSuggestions(id);
       const people = indexTree(before);
       for (const r of requests) {
         if (inbox.some(x => x.kind === r.kind && x.serial === r.serial && x.type === r.type && x.other === r.other)) continue;
-        if (inbox.length >= MAX_SUGGESTIONS) return void res.status(409).json({ error: 'the inbox is full, please try later' });
         const name = String(people.get(r.serial)?.person.name || '').slice(0, 80);
         const value = r.kind === 'delete' ? `Delete ${r.count} ${r.count === 1 ? 'person' : 'people'}`
           : `Unlink ${r.type === 'coparent' ? 'other parent' : r.type}: ${people.get(r.other)?.person.name || '#' + r.other}`;
@@ -269,7 +296,10 @@ familyRouter.post('/family/:id/changes', auth.guard('writer'), needFamily, jsonB
       }
       await atomicWrite(suggestionsPath(id), JSON.stringify(inbox));
     }
-    res.json({ date: after.date || 0, doc: viewFor(after, req.auth), queued: requests.length, ids });
+    const view = viewFor(after, req.auth);
+    const result = { queued: requests.length, ids, conflicts: explain(conflicts, view) };
+    await atomicWrite(appliedPath(id), JSON.stringify([...applied, { key: owner, result }].slice(-MAX_APPLIED)));
+    res.json({ ...result, date: after.date || 0, doc: view });
   });
 }));
 
@@ -285,7 +315,7 @@ familyRouter.get('/family/:id/history', auth.guard('admin'), needFamily, ah(asyn
   res.json(out);
 }));
 
-familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needFamily, ah(async (req, res) => {
+familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needFamily, ah(async (req, res) => withLock(req.params.id, async () => {
   if (!HISTORY_ID.test(req.params.hid)) return void res.status(400).json({ error: 'invalid version' });
   let snap;
   try { snap = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), req.params.hid + '.json'), 'utf-8')); }
@@ -293,7 +323,7 @@ familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needF
   const doc = { ...snap.doc, date: Date.now() };   // newer date, so open pages take the restored tree
   await writeDoc(req.params.id, doc, req.auth, `before restoring the version of ${new Date(snap.at).toISOString().slice(0, 16).replace('T', ' ')}`);
   res.json({ message: 'restored', id: req.params.id });
-}));
+})));
 
 // ---- what's new: a short public feed of recent changes (what changed and when, never who) ---------
 familyRouter.get('/public/family/:id/changes', needFamily, ah(async (req, res) => {
@@ -332,7 +362,7 @@ async function readSuggestions(id) {
 }
 const clip = (v, n) => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, n);
 
-familyRouter.post('/public/family/:id/suggestions', needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => {
+familyRouter.post('/public/family/:id/suggestions', needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => withLock(req.params.id, async () => {
   if (!rateOk(req.ip)) return void res.status(429).json({ error: 'too many suggestions, try again later' });
   try { if (JSON.parse((await readDoc(req.params.id)) ?? '{}').settings?.features?.suggest === false) return void res.status(403).json({ error: 'suggestions are switched off' }); } catch { /* unreadable: carry on */ }
   const b = req.body || {};
@@ -349,7 +379,7 @@ familyRouter.post('/public/family/:id/suggestions', needFamily, express.json({ l
   list.push({ id: crypto.randomBytes(4).toString('hex'), at: Date.now(), serial, person: String(person.name || '').slice(0, 80), field, value, note: clip(b.note, 300), from: clip(b.from, 60) });
   await atomicWrite(suggestionsPath(req.params.id), JSON.stringify(list));
   res.status(201).json({ message: 'thank you, an admin will review it' });
-}));
+})));
 
 familyRouter.get('/family/:id/suggestions', auth.guard('admin'), needFamily, ah(async (req, res) => {
   res.json((await readSuggestions(req.params.id)).sort((a, b) => b.at - a.at));
