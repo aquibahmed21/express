@@ -249,6 +249,9 @@ function assertNameFree(family, label, exceptUserId) {
   if (db.families[family].users.some(u => u.id !== exceptUserId && u.label.toLowerCase() === n)) throw fail(409, 'name already used');
 }
 
+/** Only root may create, promote or change an admin. */
+const adminOnlyRoot = (req, role) => { if (role === 'admin' && req.auth.role !== 'root') throw fail(403, 'only root can manage admins'); };
+
 const publicUser = u => ({ id: u.id, label: u.label, role: u.role, disabled: !!u.disabled, branch: Number.isInteger(u.branch) ? u.branch : null });
 /** A branch is the serial number of one person: a writer with a branch may only change that person's descendants. */
 const readBranch = (v) => (v === undefined || v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
@@ -263,6 +266,7 @@ router.post('/family/:id/users', guard('admin'), ah(async (req, res) => {
   if (!fam) throw fail(404, 'family not found');
   const { pin, label, role } = req.body || {};
   if (!FAMILY_ROLES.includes(role)) throw fail(400, 'role must be admin, writer or viewer');
+  adminOnlyRoot(req, role);
   if (!PIN_RE.test(String(pin ?? ''))) throw fail(400, 'PIN must be 4-12 digits');
   if (fam.users.length >= MAX_USERS) throw fail(409, `at most ${MAX_USERS} PINs per family`);
   assertNameFree(req.params.id, String(label || role));
@@ -281,6 +285,8 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   const u = fam?.users.find(x => x.id === req.params.uid);
   if (!u) throw fail(404, 'user not found');
   const { pin, label, role } = req.body || {};
+  adminOnlyRoot(req, u.role);
+  adminOnlyRoot(req, role);
   if (role !== undefined) {
     if (!FAMILY_ROLES.includes(role)) throw fail(400, 'role must be admin, writer or viewer');
     if (u.role === 'admin' && role !== 'admin' && fam.users.filter(x => x.role === 'admin').length < 2) throw fail(409, 'a family needs at least one admin');
@@ -315,8 +321,9 @@ router.delete('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   const fam = db.families[req.params.id];
   const u = fam?.users.find(x => x.id === req.params.uid);
   if (!u) throw fail(404, 'user not found');
+  adminOnlyRoot(req, u.role);
   if (u.role === 'admin' && fam.users.filter(x => x.role === 'admin').length < 2) throw fail(409, 'a family needs at least one admin');
-  fam.users = fam.users.filter(x => x !== u);
+  fam.users =  fam.users.filter(x => x !== u);
   await save();
   res.json({ message: 'removed' });
 }));
