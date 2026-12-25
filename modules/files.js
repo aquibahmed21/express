@@ -23,6 +23,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { FAMILY_DIR } = require('./storage');
 const auth = require('./auth');
+const { canSeePicture } = require('./family');
 
 const DATA_DIR = path.dirname(FAMILY_DIR);
 /** project name -> files folder. Add a project here to give it its own folder. */
@@ -266,12 +267,18 @@ function setupFiles(httpServer, verifyToken) {
     if (!who) return next(new Error('unauthorized'));
     socket.data.project = project;
     socket.data.canUpload = who.canUpload;
+    socket.data.token = socket.handshake.auth?.token || null;
     next();
   });
   io.on('connection', (socket) => {
     socket.on('files:msg', async (msg, ack) => {
       if (!socket.data.canUpload && msg && UPLOAD_TYPES.has(msg.type)) {
         socket.emit('files:msg', { type: 'UNAVAILABLE', id: msg.id, reason: 'forbidden', rid: msg.rid });
+        if (typeof ack === 'function') ack(true);
+        return;
+      }
+      if (socket.data.project === 'family' && msg && DOWNLOAD_TYPES.has(msg.type) && !(await canSeePicture(socket.data.token, msg.id))) {
+        socket.emit('files:msg', { type: 'UNAVAILABLE', id: msg.id, reason: 'not-found', rid: msg.rid });
         if (typeof ack === 'function') ack(true);
         return;
       }
@@ -314,6 +321,7 @@ function filesHttpRouter(verifyToken) {
     if (!authorize(req.query.project, token, verifyToken)) return res.status(401).json({ error: 'unauthorized' });
     const id = req.params.id;
     if (!isId(id)) return res.status(400).json({ error: 'bad id' });
+    if (req.query.project === 'family' && !(await canSeePicture(token || null, id))) return res.status(404).json({ error: 'not found' });
     const p = paths(dir, id);
     const thumb = 't' in req.query;
     const file = thumb ? p.thumb : p.final;

@@ -7,14 +7,15 @@
  *
  * Every route needs a login token (see auth.js), except the two /public routes below.
  * Roles: viewer < writer < admin < root.
- *   GET    /public/families                none    -> [{ id, name }]  (names only; for the read-only family chooser)
- *   GET    /public/family/:id              none    -> the full tree (no privacy rules)
+ *   GET    /public/families                none    -> [{ id, name }]  (names only; for the family chooser)
+ *   GET    /public/family/:id              none    -> what a visitor may see (see privacy.js)
  *   GET    /families                       root    -> [{ id, name, users, photos, updated }]
  *   POST   /families                       root    { name, id?, adminPin?, adminLabel? } create a family (a name is enough)
- *   PATCH  /family/:id                     root    { name } rename a family
+ *   PATCH  /family/:id                     admin   { name } rename a family
  *   DELETE /family/:id                     root    delete the family, its pictures and its PINs
- *   GET    /family/:id                     viewer  -> that family's JSON
- *   POST   /family/:id                     writer  replace the JSON (the family must already exist)
+ *   GET    /family/:id                     viewer  -> that family's tree, cut to the caller's role
+ *   POST   /family/:id                     admin   replace the JSON (only root may remove the tree)
+ *   POST   /family/:id/changes             writer  { base, ops } changes inside the writer's own family
  *   POST   /public/family/:id/suggestions  none    { serial, field, value, note?, from? } suggest a correction (rate limited)
  *   GET    /family/:id/suggestions         admin   -> pending suggestions
  *   POST   /family/:id/suggestions/:sid/approve|reject   admin   apply or drop one
@@ -34,6 +35,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { FAMILY_DIR, exists, atomicWrite } = require('./storage');
 const auth = require('./auth');
+const { viewFor, indexTree } = require('./privacy');
+const { applyOps, removePerson, removeLink } = require('./changes');
 
 const MAX_FAMILIES = Number(process.env.FAMILY_MAX_FAMILIES || 200);
 const MAX_PHOTO_BYTES = Number(process.env.FAMILY_PHOTO_MAX_BYTES || 5 * 1024 * 1024);
@@ -82,25 +85,53 @@ async function readDoc(id) {
 const jsonBody = express.json({ limit: MAX_JSON_BYTES });
 const validDoc = (d) => !!d && typeof d === 'object';
 
-// ---- public, read-only view -----------------------------------------------------------------
-// No privacy rules: everybody, signed in or not, sees the full tree. Only editing needs a login.
+// ---- what each caller may see (privacy.js) ----------------------------------------------------
+const VISITOR = { role: 'visitor' };
+
+async function loadDoc(id) {
+  try { return JSON.parse((await readDoc(id)) ?? '{}'); } catch { return {}; }   // unreadable file: show nothing
+}
+
+/** The signed-in person behind a request to a public route; a visitor when there is no good token. */
+const callerOf = (req, family) => {
+  const a = auth.readToken(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+  return a && (a.role === 'root' || a.family === family) ? a : VISITOR;
+};
+
 familyRouter.get('/public/families', ah(async (_req, res) => {
   res.set('Cache-Control', 'public, max-age=60');
   res.json(auth.familyList().map(f => ({ id: f.id, name: f.name })).sort((a, b) => a.name.localeCompare(b.name)));
 }));
 
 familyRouter.get('/public/family/:id', needFamily, ah(async (req, res) => {
-  let doc = {};
-  try { doc = JSON.parse((await readDoc(req.params.id)) ?? '{}'); } catch { /* unreadable file: show nothing */ }
   res.set('Cache-Control', 'no-store');
-  // The family can hide contact details from the public view (Settings > Family > Contact details).
-  const hide = ['phone', 'email', 'address'].filter(k => doc.settings?.contacts?.[k] === false);
-  if (hide.length) {
-    const strip = p => { if (!p || typeof p !== 'object') return; for (const k of hide) delete p[k]; (p.spouses || []).forEach(strip); (p.children || []).forEach(strip); };
-    strip(doc.rootPerson);
-  }
-  res.json(doc);
+  res.json(viewFor(await loadDoc(req.params.id), VISITOR));
 }));
+
+// ---- pictures: only those that belong to somebody the caller may see ---------------------------
+const PICTURE_ID = /[0-9a-f]{64}_\d+/g;
+const seen = new Map();   // key -> { at, ids }
+
+async function idsFor(family, who) {
+  const key = `${family}|${who.role}|${who.person ?? ''}`;
+  const at = await fs.stat(jsonPath(family)).then(s => s.mtimeMs, () => 0);
+  const hit = seen.get(key);
+  if (hit && hit.at === at) return hit.ids;
+  const ids = new Set(JSON.stringify(viewFor(await loadDoc(family), who)).match(PICTURE_ID) || []);
+  if (seen.size > 2000) seen.clear();
+  seen.set(key, { at, ids });
+  return ids;
+}
+
+/** `token` may be empty (a visitor, who may look into any family's public view). */
+async function canSeePicture(token, id) {
+  const a = token ? auth.readToken(token) : null;
+  if (a?.role === 'root') return true;
+  for (const f of auth.familyList()) {
+    if ((await idsFor(f.id, a && a.family === f.id ? a : VISITOR)).has(id)) return true;
+  }
+  return false;
+}
 
 familyRouter.get('/families', auth.guard('root'), ah(async (_req, res) => {
   const list = await Promise.all(auth.familyList().map(async f => ({
@@ -125,7 +156,9 @@ familyRouter.post('/families', auth.guard('root'), express.json({ limit: '10kb' 
 }));
 
 familyRouter.get('/family/:id', auth.guard('viewer'), needFamily, ah(async (req, res) => {
-  res.type('application/json').send((await readDoc(req.params.id)) ?? '{}');
+  res.set('Cache-Control', 'no-store');
+  if (['admin', 'root'].includes(req.auth.role)) return void res.type('application/json').send((await readDoc(req.params.id)) ?? '{}');
+  res.json(viewFor(await loadDoc(req.params.id), req.auth));
 }));
 
 // ---- history: every save keeps the version it replaced -------------------------------------------
@@ -194,54 +227,49 @@ function withLock(id, fn) {
   return run;
 }
 
-// ---- branch editors: a writer limited to one person's descendants --------------------------------
-/** serial -> { fields, kids, spouses, inBranch } for every person of a tree. */
-function indexBranch(doc, branch) {
-  const map = new Map();
-  const walk = (p, inside, depth = 0) => {
-    if (!p || typeof p !== 'object' || depth > 80) return;
-    const { spouses, children, ...fields } = p;
-    const here = inside || (fields.serial != null && Number(fields.serial) === branch);
-    const sp = Array.isArray(spouses) ? spouses.filter(x => x && typeof x === 'object') : [];
-    const ch = Array.isArray(children) ? children.filter(x => x && typeof x === 'object') : [];
-    if (fields.serial != null) map.set(String(fields.serial), { fields: JSON.stringify(fields), kids: ch.map(c => c.serial).join(','), spouses: sp.map(s => s.serial).join(','), inBranch: here });
-    sp.forEach(s => walk(s, here, depth + 1));
-    ch.forEach(c => walk(c, here, depth + 1));
-  };
-  walk(doc?.rootPerson, false);
-  return map;
-}
-
-/** null when the change stays inside the branch, otherwise a sentence saying why not. */
-function branchViolation(before, after, branch) {
-  const strip = (d) => { const { rootPerson, date, ...rest } = d || {}; return JSON.stringify(rest); };
-  if (strip(before) !== strip(after)) return 'a branch editor cannot change family-wide information';
-  const a = indexBranch(before, branch), b = indexBranch(after, branch);
-  if (![...a.values()].some(v => v.inBranch)) return 'your branch was not found in the tree';
-  for (const serial of new Set([...a.keys(), ...b.keys()])) {
-    const x = a.get(serial), y = b.get(serial);
-    if (!x || !y) { if (!(x || y).inBranch) return 'you can only add or remove people inside your own branch'; continue; }
-    if (x.inBranch !== y.inBranch) return 'you cannot move people into or out of your branch';
-    if (!x.inBranch && (x.fields !== y.fields || x.kids !== y.kids || x.spouses !== y.spouses)) return 'you can only change people inside your own branch';
-  }
-  return null;
-}
-
-// `?base=` is the `date` of the tree the caller edited. If the saved tree moved on, the save is refused (409)
+// `base` is the `date` of the tree the caller edited. If the saved tree moved on, the save is refused (409)
 // instead of silently replacing someone else's change.
 familyRouter.post('/family/:id', auth.guard('writer'), needFamily, jsonBody, ah(async (req, res) => {
+  // A writer sees only part of the tree, so a whole tree from them would erase what they cannot see.
+  if (req.auth.role === 'writer') return void res.status(403).json({ error: 'reload the page' });
   if (!validDoc(req.body)) return void res.status(400).json({ error: 'JSON object or array required' });
   await withLock(req.params.id, async () => {
-    let before = {};
-    try { before = JSON.parse((await readDoc(req.params.id)) ?? '{}'); } catch { /* unreadable: treated as empty */ }
+    const before = await loadDoc(req.params.id);
     const base = req.query.base;
     if (base !== undefined && Number(base) !== Number(before.date || 0)) return void res.status(409).json({ error: 'changed elsewhere' });
-    if (req.auth.role === 'writer' && req.auth.branch != null) {
-      const why = branchViolation(before, req.body, req.auth.branch);
-      if (why) return void res.status(403).json({ error: why });
-    }
-    await writeDoc(req.params.id, req.body, req.auth);
+    if (req.auth.role !== 'root' && before.rootPerson && !req.body.rootPerson) return void res.status(403).json({ error: 'only root can delete the tree' });
+    const { _scope, closed, ...doc } = req.body;
+    await writeDoc(req.params.id, doc, req.auth);
     res.json({ message: 'family updated', id: req.params.id });
+  });
+}));
+
+familyRouter.post('/family/:id/changes', auth.guard('writer'), needFamily, jsonBody, ah(async (req, res) => {
+  const id = req.params.id;
+  await withLock(id, async () => {
+    const before = await loadDoc(id);
+    if (Number(req.body?.base) !== Number(before.date || 0)) return void res.status(409).json({ error: 'changed elsewhere' });
+    if (!before.rootPerson) return void res.status(409).json({ error: 'no tree yet' });
+    const { doc, requests, ids } = applyOps(before, req.body?.ops, req.auth.role === 'writer' ? req.auth.person : before.rootPerson.serial);
+    let after = before;
+    if (JSON.stringify(doc) !== JSON.stringify(before)) {
+      after = { ...doc, date: Date.now() };
+      await writeDoc(id, after, req.auth);
+    }
+    if (requests.length) {
+      const inbox = await readSuggestions(id);
+      const people = indexTree(before);
+      for (const r of requests) {
+        if (inbox.some(x => x.kind === r.kind && x.serial === r.serial && x.type === r.type && x.other === r.other)) continue;
+        if (inbox.length >= MAX_SUGGESTIONS) return void res.status(409).json({ error: 'the inbox is full, please try later' });
+        const name = String(people.get(r.serial)?.person.name || '').slice(0, 80);
+        const value = r.kind === 'delete' ? `Delete ${r.count} ${r.count === 1 ? 'person' : 'people'}`
+          : `Unlink ${r.type === 'coparent' ? 'other parent' : r.type}: ${people.get(r.other)?.person.name || '#' + r.other}`;
+        inbox.push({ id: crypto.randomBytes(4).toString('hex'), at: Date.now(), person: name, field: r.kind, value, from: req.auth.label, ...r });
+      }
+      await atomicWrite(suggestionsPath(id), JSON.stringify(inbox));
+    }
+    res.json({ date: after.date || 0, doc: viewFor(after, req.auth), queued: requests.length, ids });
   });
 }));
 
@@ -269,16 +297,22 @@ familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needF
 
 // ---- what's new: a short public feed of recent changes (what changed and when, never who) ---------
 familyRouter.get('/public/family/:id/changes', needFamily, ah(async (req, res) => {
+  const who = callerOf(req, req.params.id);
+  res.set('Cache-Control', 'no-store');
+  if (who.role === 'visitor') return void res.json([]);
+  const full = ['admin', 'root'].includes(who.role);
   const names = (await fs.readdir(historyDir(req.params.id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort().reverse().slice(0, 40);
   const out = [];
   for (const n of names) {
     try {
       const { at, summary } = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), n), 'utf-8'));
       if (!summary || /no visible change/.test(summary)) continue;
-      out.push({ at, text: /^before restoring/.test(summary) ? 'An earlier version of the tree was brought back' : String(summary).slice(0, 200) });
+      // names and free notes are for admins; everybody else gets the counts
+      const text = /^before restoring/.test(summary) ? 'An earlier version of the tree was brought back'
+        : full ? String(summary) : (String(summary).match(/\d+ (added|removed|edited)/g) || ['Updated']).join(', ');
+      out.push({ at, text: text.slice(0, 200) });
     } catch { /* unreadable snapshot: skip */ }
   }
-  res.set('Cache-Control', 'no-store');
   res.json(out.slice(0, 25));
 }));
 
@@ -308,7 +342,7 @@ familyRouter.post('/public/family/:id/suggestions', needFamily, express.json({ l
   const value = clip(b.value, SUGGEST_FIELDS[field]);
   if (!value) return void res.status(400).json({ error: 'write what should change' });
   const doc = JSON.parse((await readDoc(req.params.id)) ?? '{}');
-  const person = peopleBySerial(doc).get(String(serial));
+  const person = indexTree(viewFor(doc, callerOf(req, req.params.id))).get(serial)?.person;
   if (!person) return void res.status(404).json({ error: 'person not found' });
   const list = await readSuggestions(req.params.id);
   if (list.length >= MAX_SUGGESTIONS) return void res.status(409).json({ error: 'the inbox is full, please try later' });
@@ -327,7 +361,7 @@ function setField(person, field, value) {
   return true;
 }
 
-familyRouter.post('/family/:id/suggestions/:sid/:action', auth.guard('admin'), needFamily, ah(async (req, res) => {
+familyRouter.post('/family/:id/suggestions/:sid/:action', auth.guard('admin'), needFamily, ah(async (req, res) => withLock(req.params.id, async () => {
   const { sid, action } = req.params;
   if (!['approve', 'reject'].includes(action)) return void res.status(400).json({ error: 'approve or reject' });
   const list = await readSuggestions(req.params.id);
@@ -342,18 +376,21 @@ familyRouter.post('/family/:id/suggestions/:sid/:action', auth.guard('admin'), n
       for (const x of [...(p.spouses || []), ...(p.children || [])]) { const r = find(x, d + 1); if (r) return r; }
       return null;
     };
-    const person = find(doc.rootPerson);
-    if (person && setField(person, sg.field, sg.value)) {
+    const person = sg.kind ? null : find(doc.rootPerson);
+    const done = sg.kind === 'delete' ? removePerson(doc, sg.serial)
+      : sg.kind === 'unlink' ? removeLink(doc, sg)
+      : !!person && setField(person, sg.field, sg.value);
+    if (done) {
       doc.date = Date.now();
-      await writeDoc(req.params.id, doc, req.auth, `suggestion approved: ${sg.field} of ${sg.person || '#' + sg.serial}`);
+      await writeDoc(req.params.id, doc, req.auth, sg.kind ? `request approved: ${sg.value}` : `suggestion approved: ${sg.field} of ${sg.person || '#' + sg.serial}`);
       applied = true;
     }
   }
   await atomicWrite(suggestionsPath(req.params.id), JSON.stringify(list.filter(x => x.id !== sid)));
   res.json({ message: action === 'approve' ? (applied ? 'applied' : 'removed (change it by hand)') : 'rejected', applied });
-}));
+})));
 
-familyRouter.patch('/family/:id', auth.guard('root'), needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => {
+familyRouter.patch('/family/:id', auth.guard('admin'), needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => {
   const oldName = auth.familyList().find(f => f.id === req.params.id)?.name;
   await auth.renameFamily(req.params.id, req.body?.name);
   // the tree's title follows the rename, unless somebody gave the tree a title of its own
@@ -375,7 +412,9 @@ const photoRoute = '/family/:id/photos';
 
 familyRouter.get(photoRoute, auth.guard('viewer'), needFamily, ah(async (req, res) => {
   const names = (await fs.readdir(photosDir(req.params.id)).catch(() => [])).filter(n => SAFE_FILE.test(n)).sort();
-  res.json(names);
+  if (['admin', 'root'].includes(req.auth.role)) return void res.json(names);
+  const view = JSON.stringify(viewFor(await loadDoc(req.params.id), req.auth));
+  res.json(names.filter(n => view.includes(n)));
 }));
 
 familyRouter.post(photoRoute, auth.guard('writer'), needFamily,
@@ -408,6 +447,8 @@ familyRouter.post(photoRoute, auth.guard('writer'), needFamily,
 familyRouter.get(`${photoRoute}/:file`, auth.guard('viewer', { allowQueryToken: true }), needFamily, ah(async (req, res) => {
   const file = String(req.params.file);
   if (!SAFE_FILE.test(file)) return void res.status(400).json({ error: 'invalid file name' });
+  if (!['admin', 'root'].includes(req.auth.role) && !JSON.stringify(viewFor(await loadDoc(req.params.id), req.auth)).includes(file))
+    return void res.status(404).json({ error: 'photo not found' });
   try {
     const data = await fs.readFile(path.join(photosDir(req.params.id), file));
     res.set({
@@ -423,7 +464,7 @@ familyRouter.get(`${photoRoute}/:file`, auth.guard('viewer', { allowQueryToken: 
   }
 }));
 
-familyRouter.delete(`${photoRoute}/:file`, auth.guard('writer'), needFamily, ah(async (req, res) => {
+familyRouter.delete(`${photoRoute}/:file`, auth.guard('admin'), needFamily, ah(async (req, res) => {
   const file = String(req.params.file);
   if (!SAFE_FILE.test(file)) return void res.status(400).json({ error: 'invalid file name' });
   try {
@@ -435,4 +476,4 @@ familyRouter.delete(`${photoRoute}/:file`, auth.guard('writer'), needFamily, ah(
   res.json({ message: 'deleted' });
 }));
 
-module.exports = { familyRouter, initFamilyStorage };
+module.exports = { familyRouter, initFamilyStorage, canSeePicture };

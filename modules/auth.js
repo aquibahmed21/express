@@ -100,7 +100,7 @@ function readToken(token) {
   if (p.r === 'root') return p.v === db.root.v ? { role: 'root', family: null, userId: null, label: 'Root' } : null;
   const user = db.families[p.f]?.users.find(u => u.id === p.u);
   if (!user || user.disabled || user.v !== p.v) return null;     // PIN or role changed, switched off, or user removed
-  return { role: user.role, family: p.f, userId: user.id, label: user.label, branch: Number.isInteger(user.branch) ? user.branch : null };
+  return { role: user.role, family: p.f, userId: user.id, label: user.label, person: Number.isInteger(user.person) ? user.person : null };
 }
 
 const tokenFor = (role, family, user) => role === 'root' ? makeToken({ r: 'root', v: db.root.v }) : makeToken({ r: 'u', f: family, u: user.id, v: user.v });
@@ -212,7 +212,7 @@ router.post('/auth/login', ah(async (req, res) => {
     token: tokenFor(match.role, famId, match.user), role: match.role,
     family: match.role === 'root' ? null : famId, familyName: match.role === 'root' ? null : db.families[famId].name,
     label: match.user?.label || 'Root',
-    branch: Number.isInteger(match.user?.branch) ? match.user.branch : null
+    person: Number.isInteger(match.user?.person) ? match.user.person : null
   });
 }));
 
@@ -252,9 +252,9 @@ function assertNameFree(family, label, exceptUserId) {
 /** Only root may create, promote or change an admin. */
 const adminOnlyRoot = (req, role) => { if (role === 'admin' && req.auth.role !== 'root') throw fail(403, 'only root can manage admins'); };
 
-const publicUser = u => ({ id: u.id, label: u.label, role: u.role, disabled: !!u.disabled, branch: Number.isInteger(u.branch) ? u.branch : null });
-/** A branch is the serial number of one person: a writer with a branch may only change that person's descendants. */
-const readBranch = (v) => (v === undefined || v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
+const publicUser = u => ({ id: u.id, label: u.label, role: u.role, disabled: !!u.disabled, person: Number.isInteger(u.person) ? u.person : null });
+/** A writer is linked to one person in the tree (themselves); their own family follows from it. */
+const readPerson = (v) => (v === undefined || v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
 
 router.get('/family/:id/users', guard('admin'), (req, res) => {
   if (!hasFamily(req.params.id)) throw fail(404, 'family not found');
@@ -270,11 +270,11 @@ router.post('/family/:id/users', guard('admin'), ah(async (req, res) => {
   if (!PIN_RE.test(String(pin ?? ''))) throw fail(400, 'PIN must be 4-12 digits');
   if (fam.users.length >= MAX_USERS) throw fail(409, `at most ${MAX_USERS} PINs per family`);
   assertNameFree(req.params.id, String(label || role));
-  const branch = readBranch(req.body?.branch);
-  if (branch === undefined) throw fail(400, 'branch must be the serial number of a person');
-  if (branch !== null && role !== 'writer') throw fail(400, 'only a writer can be limited to a branch');
+  const person = readPerson(req.body?.person);
+  if (person === undefined) throw fail(400, 'person must be a serial number');
+  if (person !== null && role !== 'writer') throw fail(400, 'only a writer is linked to a person');
   const u = { id: crypto.randomBytes(3).toString('hex'), label: String(label || role).slice(0, 40), role, v: 1, ...(await hashPin(String(pin))) };
-  if (branch !== null) u.branch = branch;
+  if (person !== null) u.person = person;
   fam.users.push(u);
   await save();
   res.status(201).json(publicUser(u));
@@ -303,15 +303,16 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
     u.v += 1;           // an active session stops working at once
   }
   if (label !== undefined) { assertNameFree(req.params.id, String(label).slice(0, 40), u.id); u.label = String(label).slice(0, 40); }
-  if (req.body?.branch !== undefined)
+  if (req.body?.person !== undefined)
   {
-    const b = readBranch(req.body.branch);
-    if (b === undefined) throw fail(400, 'branch must be the serial number of a person');
-    if (b !== null && (role ?? u.role) !== 'writer') throw fail(400, 'only a writer can be limited to a branch');
-    if (b === null) delete u.branch; else u.branch = b;
-    u.v += 1;           // the person signs in again and picks up the new limit
+    const p = readPerson(req.body.person);
+    if (p === undefined) throw fail(400, 'person must be a serial number');
+    if (p !== null && (role ?? u.role) !== 'writer') throw fail(400, 'only a writer is linked to a person');
+    if ((u.person ?? null) !== p) u.v += 1;           // they sign in again and pick up the new family
+    delete u.branch;
+    if (p === null) delete u.person; else u.person = p;
   }
-  if (role !== undefined && role !== u.role) { u.role = role; if (role !== 'writer') delete u.branch; u.v += 1; }
+  if (role !== undefined && role !== u.role) { u.role = role; if (role !== 'writer') { delete u.person; delete u.branch; } u.v += 1; }
   if (h) { Object.assign(u, h); u.v += 1; }
   await save();
   res.json(publicUser(u));

@@ -1,4 +1,4 @@
-// Adds a writer who may only change one person's descendants (a "branch editor").
+// Adds a writer linked to one person; they may change that person's family.
 //   node scripts/add-branch-editor.js family/auth.json <family-id> "<label>" <PIN> <person-serial>
 // Stop the server first (it keeps auth.json in memory), then start it again.
 const fs = require('fs');
@@ -17,6 +17,6 @@ for (const u of fam.users) {
   const h = crypto.scryptSync(pin, Buffer.from(u.salt, 'hex'), 32).toString('hex');
   if (h === u.hash) { console.error('that PIN is already used in this family'); process.exit(1); }
 }
-fam.users.push({ id: crypto.randomBytes(3).toString('hex'), label: label.slice(0, 40), role: 'writer', v: 1, salt, hash, branch: Number(serial) });
+fam.users.push({ id: crypto.randomBytes(3).toString('hex'), label: label.slice(0, 40), role: 'writer', v: 1, salt, hash, person: Number(serial) });
 fs.writeFileSync(file, JSON.stringify(db, null, 2));
-console.log(`added "${label}" to ${family}: writer limited to the branch of person #${serial}`);
+console.log(`added "${label}" to ${family}: writer linked to person #${serial}`);
