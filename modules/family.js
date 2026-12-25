@@ -186,6 +186,14 @@ async function writeDoc(id, doc, who, note) {
   await atomicWrite(jsonPath(id), JSON.stringify(doc, null, 2));
 }
 
+/** One save at a time per family, so the version check and the write cannot interleave. */
+const locks = new Map();
+function withLock(id, fn) {
+  const run = (locks.get(id) || Promise.resolve()).then(fn);
+  locks.set(id, run.catch(() => {}));
+  return run;
+}
+
 // ---- branch editors: a writer limited to one person's descendants --------------------------------
 /** serial -> { fields, kids, spouses, inBranch } for every person of a tree. */
 function indexBranch(doc, branch) {
@@ -219,16 +227,22 @@ function branchViolation(before, after, branch) {
   return null;
 }
 
+// `?base=` is the `date` of the tree the caller edited. If the saved tree moved on, the save is refused (409)
+// instead of silently replacing someone else's change.
 familyRouter.post('/family/:id', auth.guard('writer'), needFamily, jsonBody, ah(async (req, res) => {
   if (!validDoc(req.body)) return void res.status(400).json({ error: 'JSON object or array required' });
-  if (req.auth.role === 'writer' && req.auth.branch != null) {
+  await withLock(req.params.id, async () => {
     let before = {};
     try { before = JSON.parse((await readDoc(req.params.id)) ?? '{}'); } catch { /* unreadable: treated as empty */ }
-    const why = branchViolation(before, req.body, req.auth.branch);
-    if (why) return void res.status(403).json({ error: why });
-  }
-  await writeDoc(req.params.id, req.body, req.auth);
-  res.json({ message: 'family updated', id: req.params.id });
+    const base = req.query.base;
+    if (base !== undefined && Number(base) !== Number(before.date || 0)) return void res.status(409).json({ error: 'changed elsewhere' });
+    if (req.auth.role === 'writer' && req.auth.branch != null) {
+      const why = branchViolation(before, req.body, req.auth.branch);
+      if (why) return void res.status(403).json({ error: why });
+    }
+    await writeDoc(req.params.id, req.body, req.auth);
+    res.json({ message: 'family updated', id: req.params.id });
+  });
 }));
 
 familyRouter.get('/family/:id/history', auth.guard('admin'), needFamily, ah(async (req, res) => {
@@ -340,7 +354,14 @@ familyRouter.post('/family/:id/suggestions/:sid/:action', auth.guard('admin'), n
 }));
 
 familyRouter.patch('/family/:id', auth.guard('root'), needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => {
+  const oldName = auth.familyList().find(f => f.id === req.params.id)?.name;
   await auth.renameFamily(req.params.id, req.body?.name);
+  // the tree's title follows the rename, unless somebody gave the tree a title of its own
+  await withLock(req.params.id, async () => {
+    let doc = null;
+    try { doc = JSON.parse((await readDoc(req.params.id)) ?? 'null'); } catch { /* unreadable: leave it */ }
+    if (doc?.familyName === oldName) await writeDoc(req.params.id, { ...doc, familyName: String(req.body.name).trim().slice(0, 80), date: Date.now() }, req.auth, 'family renamed');
+  });
   res.json({ message: 'family renamed' });
 }));
 
