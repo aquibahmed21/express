@@ -15,6 +15,9 @@
  *   POST /expense/upload     Bearer, raw .db body -> { name, size, kept }
  *   GET  /expense/backups    Bearer               -> { keepDays, files: [{ name, size, modified }] }
  *   GET  /expense/backups/:name  Bearer           -> the .db file
+ *   PUT  /expense/files/:sha Bearer, raw body     -> { sha, size }   (stored by SHA-256; the body must hash to :sha)
+ *   GET  /expense/files/:sha Bearer               -> the file         (vault photos and PDFs; never pruned)
+ *   PUT/GET/DELETE /expense/health/:person/:thumb|orig/:sha_size  Bearer -> health records, one folder per person, named <sha256>_<size>
  */
 const express = require('express');
 const fs = require('fs');
@@ -189,6 +192,62 @@ router.get('/expense/backups/:name', auth, ah(async (req, res) => {
   const file = path.join(userDir(req.phone), name);
   if (!fs.existsSync(file)) throw fail(404, 'No such backup');
   res.download(file, name);
+}));
+
+// ── Vault files: content-addressed (name = SHA-256 of the bytes), kept in <mobile>/files/ ─────────
+const SHA_RE = /^[a-f0-9]{64}$/;
+const MAX_FILE = 15 * 1024 * 1024; // 15 MB
+const filesDir = (phone) => path.join(userDir(phone), 'files');
+
+router.put('/expense/files/:sha', auth, express.raw({ type: () => true, limit: MAX_FILE }), ah(async (req, res) => {
+  const sha = req.params.sha;
+  if (!SHA_RE.test(sha)) throw fail(400, 'Bad file id');
+  const body = req.body;
+  if (!Buffer.isBuffer(body) || !body.length) throw fail(400, 'No file received');
+  if (crypto.createHash('sha256').update(body).digest('hex') !== sha) throw fail(400, 'The file does not match its SHA-256');
+  await fsp.mkdir(filesDir(req.phone), { recursive: true });
+  await atomicWrite(path.join(filesDir(req.phone), sha), body);
+  res.status(201).json({ sha, size: body.length });
+}));
+
+router.get('/expense/files/:sha', auth, ah(async (req, res) => {
+  const sha = req.params.sha;
+  if (!SHA_RE.test(sha)) throw fail(400, 'Bad file id');
+  const file = path.join(filesDir(req.phone), sha);
+  if (!fs.existsSync(file)) throw fail(404, 'No such file');
+  res.type('application/octet-stream').sendFile(file);
+}));
+
+// ── Health records: one folder per person, thumb/ and orig/ inside, each file named <sha256>_<size> ─────────
+const HNAME_RE = /^[a-f0-9]{64}_\d+$/;
+const slug = (t) => String(t || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+const healthFile = (phone, person, kind, name) => path.join(userDir(phone), 'health', slug(person), kind, name);
+const mimeOf = (b) => (b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg' : b[0] === 0x89 && b[1] === 0x50 ? 'image/png' : b[0] === 0x25 && b[1] === 0x50 ? 'application/pdf' : b[0] === 0x52 && b[1] === 0x49 ? 'image/webp' : 'application/octet-stream');
+const healthArgs = (req) => {
+  const { person, kind, name } = req.params;
+  if (!slug(person)) throw fail(400, 'Bad person');
+  if (kind !== 'thumb' && kind !== 'orig') throw fail(400, 'Bad kind');
+  if (!HNAME_RE.test(name)) throw fail(400, 'Bad file name');
+  return { person, kind, name };
+};
+router.put('/expense/health/:person/:kind/:name', auth, express.raw({ type: () => true, limit: MAX_FILE }), ah(async (req, res) => {
+  const { person, kind, name } = healthArgs(req); const body = req.body;
+  if (!Buffer.isBuffer(body) || !body.length) throw fail(400, 'No file received');
+  const [sha, size] = name.split('_');
+  if (Number(size) !== body.length) throw fail(400, 'The file size does not match its name');
+  if (crypto.createHash('sha256').update(body).digest('hex') !== sha) throw fail(400, 'The file does not match its SHA-256');
+  const file = healthFile(req.phone, person, kind, name);
+  await fsp.mkdir(path.dirname(file), { recursive: true }); await atomicWrite(file, body);
+  res.status(201).json({ name, size: body.length });
+}));
+router.get('/expense/health/:person/:kind/:name', auth, ah(async (req, res) => {
+  const { person, kind, name } = healthArgs(req); const file = healthFile(req.phone, person, kind, name);
+  if (!fs.existsSync(file)) throw fail(404, 'No such file');
+  const head = Buffer.alloc(4); const fd = fs.openSync(file, 'r'); fs.readSync(fd, head, 0, 4, 0); fs.closeSync(fd);
+  res.type(mimeOf(head)).sendFile(file);
+}));
+router.delete('/expense/health/:person/:kind/:name', auth, ah(async (req, res) => {
+  const { person, kind, name } = healthArgs(req); await fsp.rm(healthFile(req.phone, person, kind, name), { force: true }); res.json({ ok: true });
 }));
 
 module.exports = { expenseRouter: router };
