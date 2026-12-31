@@ -17,7 +17,7 @@
  *   GET  /expense/backups/:name  Bearer           -> the .db file
  *   PUT  /expense/files/:sha Bearer, raw body     -> { sha, size }   (stored by SHA-256; the body must hash to :sha)
  *   GET  /expense/files/:sha Bearer               -> the file         (vault photos and PDFs; never pruned)
- *   PUT/GET/DELETE /expense/health/:person/:thumb|orig/:sha_size  Bearer -> health records, one folder per person, named <sha256>_<size>
+ *   PUT/GET/DELETE /expense/health/:person/:section/:thumb|orig/:sha_size  Bearer -> health records: one folder per person, then one per section (dental, skin, ...), named <sha256>_<size>
  */
 const express = require('express');
 const fs = require('fs');
@@ -248,6 +248,37 @@ router.get('/expense/health/:person/:kind/:name', auth, ah(async (req, res) => {
 }));
 router.delete('/expense/health/:person/:kind/:name', auth, ah(async (req, res) => {
   const { person, kind, name } = healthArgs(req); await fsp.rm(healthFile(req.phone, person, kind, name), { force: true }); res.json({ ok: true });
+}));
+
+// The section folders: <user>/health/<person>/<section>/{thumb,orig}/<sha256>_<size>. A section is a body area or topic (dental, skin, stomach, general ...).
+const sectionSlug = (v) => { const t = slug(v); return t && t !== 'thumb' && t !== 'orig' ? t : ''; };
+const healthArgs2 = (req) => {
+  const { person, section, kind, name } = req.params;
+  if (!slug(person)) throw fail(400, 'Bad person');
+  if (!sectionSlug(section)) throw fail(400, 'Bad section');
+  if (kind !== 'thumb' && kind !== 'orig') throw fail(400, 'Bad kind');
+  if (!HNAME_RE.test(name)) throw fail(400, 'Bad file name');
+  return { person, section, kind, name };
+};
+const healthFile2 = (phone, person, section, kind, name) => path.join(userDir(phone), 'health', slug(person), sectionSlug(section), kind, name);
+router.put('/expense/health/:person/:section/:kind/:name', auth, express.raw({ type: () => true, limit: MAX_FILE }), ah(async (req, res) => {
+  const { person, section, kind, name } = healthArgs2(req); const body = req.body;
+  if (!Buffer.isBuffer(body) || !body.length) throw fail(400, 'No file received');
+  const [sha, size] = name.split('_');
+  if (Number(size) !== body.length) throw fail(400, 'The file size does not match its name');
+  if (crypto.createHash('sha256').update(body).digest('hex') !== sha) throw fail(400, 'The file does not match its SHA-256');
+  const file = healthFile2(req.phone, person, section, kind, name);
+  await fsp.mkdir(path.dirname(file), { recursive: true }); await atomicWrite(file, body);
+  res.status(201).json({ name, size: body.length });
+}));
+router.get('/expense/health/:person/:section/:kind/:name', auth, ah(async (req, res) => {
+  const { person, section, kind, name } = healthArgs2(req); const file = healthFile2(req.phone, person, section, kind, name);
+  if (!fs.existsSync(file)) throw fail(404, 'No such file');
+  const head = Buffer.alloc(4); const fd = fs.openSync(file, 'r'); fs.readSync(fd, head, 0, 4, 0); fs.closeSync(fd);
+  res.type(mimeOf(head)).sendFile(file);
+}));
+router.delete('/expense/health/:person/:section/:kind/:name', auth, ah(async (req, res) => {
+  const { person, section, kind, name } = healthArgs2(req); await fsp.rm(healthFile2(req.phone, person, section, kind, name), { force: true }); res.json({ ok: true });
 }));
 
 module.exports = { expenseRouter: router };
