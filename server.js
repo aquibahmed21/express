@@ -10,6 +10,7 @@ const { setupFiles, filesHttpRouter } = require('./modules/files');
 const { historyRouter } = require('./modules/history');
 const { scheduleRouter, startScheduler } = require('./modules/schedule');
 const { adminToolsRouter } = require('./modules/admin-tools');
+const { profileRouter, attachProfileIo } = require('./modules/profile');
 
 const app = express();
 const server = http.createServer(app);
@@ -28,6 +29,7 @@ app.use(express.json());
 app.use(authRouter);
 app.use(usersRouter);
 app.use(historyRouter(verifyToken));
+app.use(profileRouter(verifyToken));
 app.use(scheduleRouter(verifyToken));
 app.use(adminToolsRouter(onlinePhones));
 app.use(filesHttpRouter(verifyToken));
@@ -52,6 +54,7 @@ async function start() {
   ]);
   const io = setupSignaling(server, verifyToken);
   startScheduler(io, onlinePhones);
+  attachProfileIo(io);
   setupFiles(server, verifyToken);
   setOnlinePhones(onlinePhones);
   server.listen(PORT, '0.0.0.0', () => {
