@@ -17,6 +17,8 @@
  *   GET  /expense/backups/:name  Bearer           -> the .db file
  *   PUT  /expense/files/:sha Bearer, raw body     -> { sha, size }   (stored by SHA-256; the body must hash to :sha)
  *   GET  /expense/files/:sha Bearer               -> the file         (vault photos and PDFs; never pruned)
+ *   GET  /expense/rates/:city[?from=YYYY-MM-DD] Bearer -> { city, days: { 'YYYY-MM-DD': [24K, 22K, 18K, silver] }, updated }   (paise per gram, shared by every user)
+ *   PUT  /expense/rates/:city  Bearer, { days }   -> { added, filled, rejected, total }   (only missing days are added; every value is checked)
  *   PUT/GET/DELETE /expense/health/:person/:thumb|orig/:sha_size  Bearer -> health records, one folder per person, named <sha256>_<size>
  */
 const express = require('express');
@@ -250,4 +252,63 @@ router.delete('/expense/health/:person/:kind/:name', auth, ah(async (req, res) =
   const { person, kind, name } = healthArgs(req); await fsp.rm(healthFile(req.phone, person, kind, name), { force: true }); res.json({ ok: true });
 }));
 
-module.exports = { expenseRouter: router };
+// ── Shared gold and silver rates: one file per city, the same for every user ─────────────────────────
+// A phone that loaded old days from the web sends them here; other phones fetch them instead of loading day by day.
+// Values are paise per gram: [24K, 22K, 18K, silver]. Only missing days are added, and each value must be sane.
+const RATES_DIR = path.join(EXPENSE_DIR, 'rates');
+const CITY_RE = /^[a-z]{2,30}$/; const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_RATE_DAYS = 5000; const MAX_PAISE = 100_000_000; // Rs 10 lakh a gram is far above any real rate
+const rateJson = express.json({ limit: '2mb' });
+const rateLocks = new Map();
+const ratesFile = (city) => path.join(RATES_DIR, `${city}.json`);
+const cityOf = (req) => { const c = String(req.params.city || '').toLowerCase(); if (!CITY_RE.test(c)) throw fail(400, 'Bad city'); return c; };
+async function readRates(city) { try { return JSON.parse(await fsp.readFile(ratesFile(city), 'utf8')); } catch (_) { return { days: {}, updated: '' }; } }
+const lockFor = (city, fn) => { const run = (rateLocks.get(city) || Promise.resolve()).then(fn, fn); rateLocks.set(city, run.catch(() => {})); return run; };
+const nearestKnown = (days, sorted, date, i) => { // the value of metal i on the closest saved day before `date`, else the closest after it
+  let before = 0, after = 0;
+  for (const d of sorted) { const v = days[d][i]; if (!(v > 0)) continue; if (d < date) before = v; else if (d > date) { after = v; break; } }
+  return before || after;
+};
+/** Merge submitted days into saved ones. Returns { days, added, filled, rejected }. */
+function mergeRates(saved, sent, todayIso, tomorrowIso) {
+  const days = { ...saved }; let added = 0, filled = 0, rejected = 0;
+  const dates = Object.keys(sent || {}).filter((d) => DAY_RE.test(d)).sort(); rejected += Object.keys(sent || {}).length - dates.length;
+  const sorted = Object.keys(days).sort();
+  for (const date of dates.slice(0, MAX_RATE_DAYS)) {
+    const v = sent[date];
+    if (date < '2010-01-01' || date > tomorrowIso || !Array.isArray(v) || v.length !== 4 || !v.every((x) => Number.isInteger(x) && x >= 0 && x <= MAX_PAISE) || !v.some((x) => x > 0)) { rejected++; continue; }
+    const cur = days[date]; const next = cur ? cur.slice() : [0, 0, 0, 0]; let bad = false, changed = false;
+    for (let i = 0; i < 4; i++) {
+      if (!(v[i] > 0) || (cur && cur[i] > 0)) continue;     // nothing sent, or that value is already saved
+      const ref = nearestKnown(days, sorted, date, i);
+      if (ref && (v[i] > ref * 2 || v[i] < ref / 2)) { bad = true; break; }   // a jump no real rate makes
+      next[i] = v[i]; changed = true;
+    }
+    if (bad) { rejected++; continue; }
+    if (!changed) continue;
+    if (cur) filled++; else { added++; sorted.push(date); sorted.sort(); }
+    days[date] = next;
+  }
+  return { days, added, filled, rejected };
+}
+
+router.get('/expense/rates/:city', auth, ah(async (req, res) => {
+  const city = cityOf(req); const from = DAY_RE.test(String(req.query.from || '')) ? String(req.query.from) : '';
+  const all = await readRates(city); const days = {};
+  for (const d of Object.keys(all.days).sort()) if (d >= from) days[d] = all.days[d];
+  res.json({ city, days, updated: all.updated || '' });
+}));
+
+router.put('/expense/rates/:city', auth, rateJson, ah(async (req, res) => {
+  const city = cityOf(req); const sent = req.body && req.body.days;
+  if (!sent || typeof sent !== 'object' || Array.isArray(sent)) throw fail(400, 'Send { days }');
+  const now = new Date(); const todayIso = now.toISOString().slice(0, 10); const tomorrowIso = new Date(now.getTime() + 2 * 864e5).toISOString().slice(0, 10);
+  const out = await lockFor(city, async () => {
+    const saved = await readRates(city); const m = mergeRates(saved.days || {}, sent, todayIso, tomorrowIso);
+    if (m.added || m.filled) { await fsp.mkdir(RATES_DIR, { recursive: true }); await atomicWrite(ratesFile(city), JSON.stringify({ days: m.days, updated: now.toISOString() })); }
+    return { added: m.added, filled: m.filled, rejected: m.rejected, total: Object.keys(m.days).length };
+  });
+  res.json(out);
+}));
+
+module.exports = { expenseRouter: router, mergeRates };
