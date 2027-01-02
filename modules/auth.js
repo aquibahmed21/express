@@ -249,6 +249,9 @@ function assertNameFree(family, label, exceptUserId) {
   if (db.families[family].users.some(u => u.id !== exceptUserId && u.label.toLowerCase() === n)) throw fail(409, 'name already used');
 }
 
+/** An admin may not leave their family without an admin; root may. */
+const needsAnAdmin = (req, admins) => { if (req.auth.role !== 'root' && admins.length < 2) throw fail(409, 'a family needs at least one admin'); };
+
 /** Only root may create, promote or change an admin. */
 const adminOnlyRoot = (req, role) => { if (role === 'admin' && req.auth.role !== 'root') throw fail(403, 'only root can manage admins'); };
 
@@ -289,7 +292,7 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   adminOnlyRoot(req, role);
   if (role !== undefined) {
     if (!FAMILY_ROLES.includes(role)) throw fail(400, 'role must be admin, writer or viewer');
-    if (u.role === 'admin' && role !== 'admin' && fam.users.filter(x => x.role === 'admin').length < 2) throw fail(409, 'a family needs at least one admin');
+    if (u.role === 'admin' && role !== 'admin') needsAnAdmin(req, fam.users.filter(x => x.role === 'admin'));
   }
   let h = null;
   if (pin !== undefined) {
@@ -298,7 +301,7 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   }
   if (req.body?.disabled !== undefined) {
     const off = req.body.disabled === true;
-    if (off && !u.disabled && u.role === 'admin' && fam.users.filter(x => x.role === 'admin' && !x.disabled).length < 2) throw fail(409, 'a family needs at least one admin');
+    if (off && !u.disabled && u.role === 'admin') needsAnAdmin(req, fam.users.filter(x => x.role === 'admin' && !x.disabled));
     if (off) u.disabled = true; else delete u.disabled;
     u.v += 1;           // an active session stops working at once
   }
@@ -323,7 +326,7 @@ router.delete('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   const u = fam?.users.find(x => x.id === req.params.uid);
   if (!u) throw fail(404, 'user not found');
   adminOnlyRoot(req, u.role);
-  if (u.role === 'admin' && fam.users.filter(x => x.role === 'admin').length < 2) throw fail(409, 'a family needs at least one admin');
+  if (u.role === 'admin') needsAnAdmin(req, fam.users.filter(x => x.role === 'admin'));
   fam.users =  fam.users.filter(x => x !== u);
   await save();
   res.json({ message: 'removed' });
