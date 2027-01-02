@@ -9,6 +9,8 @@
  * Roles: viewer < writer < admin < root.
  *   GET    /public/families                none    -> [{ id, name }]  (names only; for the family chooser)
  *   GET    /public/family/:id              none    -> what a visitor may see (see privacy.js)
+ *   GET    /public/family/:id/features     any     -> { off: [...] } features switched off for the caller
+ *   GET|PUT /family/:id/access             admin   the feature switches (see features.js)
  *   GET    /families                       root    -> [{ id, name, users, photos, updated }]
  *   POST   /families                       root    { name, id?, adminPin?, adminLabel? } create a family (a name is enough)
  *   PATCH  /family/:id                     admin   { name } rename a family
@@ -35,6 +37,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { FAMILY_DIR, exists, atomicWrite } = require('./storage');
 const auth = require('./auth');
+const { offFor } = require('./features');
 const { viewFor, indexTree } = require('./privacy');
 const { changesBetween, maySee } = require('./changelog');
 const { applyOps, removePerson, removeLink } = require('./changes');
@@ -107,6 +110,26 @@ familyRouter.get('/public/families', ah(async (_req, res) => {
 familyRouter.get('/public/family/:id', needFamily, ah(async (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json(viewFor(await loadDoc(req.params.id), VISITOR));
+}));
+
+// ---- feature switches (features.js) -------------------------------------------------------------
+const offList = async (family, who) => offFor(auth.accessOf(family), who, (await loadDoc(family)).settings?.features);
+
+familyRouter.get('/public/family/:id/features', needFamily, ah(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ off: await offList(req.params.id, callerOf(req, req.params.id)) });
+}));
+
+/** What the Features screen edits: the caller's own layer, and for an admin the root layer above it. */
+familyRouter.get('/family/:id/access', auth.guard('admin'), needFamily, ah(async (req, res) => {
+  const access = auth.accessOf(req.params.id);
+  res.set('Cache-Control', 'no-store');
+  res.json(req.auth.role === 'root' ? { mine: access.root || {} } : { mine: access.admin || {}, above: access.root || {} });
+}));
+
+familyRouter.put('/family/:id/access', auth.guard('admin'), needFamily, express.json({ limit: '50kb' }), ah(async (req, res) => {
+  await auth.setAccess(req.params.id, req.auth, req.body);
+  res.json({ message: 'saved' });
 }));
 
 // ---- pictures: only those that belong to somebody the caller may see ---------------------------
@@ -368,7 +391,7 @@ const clip = (v, n) => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e
 
 familyRouter.post('/public/family/:id/suggestions', needFamily, express.json({ limit: '10kb' }), ah(async (req, res) => withLock(req.params.id, async () => {
   if (!rateOk(req.ip)) return void res.status(429).json({ error: 'too many suggestions, try again later' });
-  try { if (JSON.parse((await readDoc(req.params.id)) ?? '{}').settings?.features?.suggest === false) return void res.status(403).json({ error: 'suggestions are switched off' }); } catch { /* unreadable: carry on */ }
+  if ((await offList(req.params.id, callerOf(req, req.params.id))).includes('suggest')) return void res.status(403).json({ error: 'suggestions are switched off' });
   const b = req.body || {};
   const field = Object.prototype.hasOwnProperty.call(SUGGEST_FIELDS, b.field) ? b.field : null;
   const serial = Number(b.serial);
