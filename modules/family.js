@@ -36,6 +36,7 @@ const crypto = require('crypto');
 const { FAMILY_DIR, exists, atomicWrite } = require('./storage');
 const auth = require('./auth');
 const { viewFor, indexTree } = require('./privacy');
+const { changesBetween, maySee } = require('./changelog');
 const { applyOps, removePerson, removeLink } = require('./changes');
 
 const MAX_FAMILIES = Number(process.env.FAMILY_MAX_FAMILIES || 200);
@@ -207,7 +208,8 @@ async function pushHistory(id, oldText, newDoc, who, note) {
   const hid = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
   await fs.mkdir(historyDir(id), { recursive: true });
   await atomicWrite(path.join(historyDir(id), hid + '.json'), JSON.stringify({
-    at: Date.now(), by: String(who?.label || 'unknown').slice(0, 40), role: who?.role || '', summary: note || sum.text,
+    at: Date.now(), by: String(who?.label || 'unknown').slice(0, 40), role: who?.role || '', userId: who?.userId ?? null, summary: note || sum.text,
+    changes: changesBetween(before, newDoc),
     members: peopleBySerial(before).size, doc: before
   }));
   const files = (await fs.readdir(historyDir(id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort();
@@ -303,16 +305,26 @@ familyRouter.post('/family/:id/changes', auth.guard('writer'), needFamily, jsonB
   });
 }));
 
-familyRouter.get('/family/:id/history', auth.guard('admin'), needFamily, ah(async (req, res) => {
-  const names = (await fs.readdir(historyDir(req.params.id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort().reverse();
+/** The saved versions this caller may see, newest first, each with what the save after it changed. */
+async function historyFor(id, who, limit = Infinity) {
+  const names = (await fs.readdir(historyDir(id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort().reverse();
   const out = [];
+  let newer = null;      // the tree as it was after the entry being read
   for (const n of names) {
+    if (out.length >= limit) break;
     try {
-      const { at, by, role, summary, members } = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), n), 'utf-8'));
-      out.push({ id: n.replace(/\.json$/, ''), at, by, role, summary, members });
+      const { at, by, role, userId, summary, members, changes, doc } = JSON.parse(await fs.readFile(path.join(historyDir(id), n), 'utf-8'));
+      if (maySee({ by, role, userId }, who)) {
+        out.push({ id: n.replace(/\.json$/, ''), at, by, role, summary, members, changes: changes || changesBetween(doc, newer || await loadDoc(id)) });
+      }
+      newer = doc;
     } catch { /* unreadable snapshot: skip */ }
   }
-  res.json(out);
+  return out;
+}
+
+familyRouter.get('/family/:id/history', auth.guard('writer'), needFamily, ah(async (req, res) => {
+  res.json(await historyFor(req.params.id, req.auth));
 }));
 
 familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needFamily, ah(async (req, res) => withLock(req.params.id, async () => {
@@ -320,29 +332,19 @@ familyRouter.post('/family/:id/history/:hid/restore', auth.guard('admin'), needF
   let snap;
   try { snap = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), req.params.hid + '.json'), 'utf-8')); }
   catch { return void res.status(404).json({ error: 'version not found' }); }
+  if (!maySee(snap, req.auth)) return void res.status(404).json({ error: 'version not found' });
   const doc = { ...snap.doc, date: Date.now() };   // newer date, so open pages take the restored tree
   await writeDoc(req.params.id, doc, req.auth, `before restoring the version of ${new Date(snap.at).toISOString().slice(0, 16).replace('T', ' ')}`);
   res.json({ message: 'restored', id: req.params.id });
 })));
 
-// ---- what's new: a short public feed of recent changes (what changed and when, never who) ---------
+// ---- what's new: the same history as a short feed, so readers and visitors get nothing ---------
 familyRouter.get('/public/family/:id/changes', needFamily, ah(async (req, res) => {
   const who = callerOf(req, req.params.id);
   res.set('Cache-Control', 'no-store');
-  if (who.role === 'visitor') return void res.json([]);
-  const full = ['admin', 'root'].includes(who.role);
-  const names = (await fs.readdir(historyDir(req.params.id)).catch(() => [])).filter(n => HISTORY_ID.test(n.replace(/\.json$/, ''))).sort().reverse().slice(0, 40);
-  const out = [];
-  for (const n of names) {
-    try {
-      const { at, summary } = JSON.parse(await fs.readFile(path.join(historyDir(req.params.id), n), 'utf-8'));
-      if (!summary || /no visible change/.test(summary)) continue;
-      // names and free notes are for admins; everybody else gets the counts
-      const text = /^before restoring/.test(summary) ? 'An earlier version of the tree was brought back'
-        : full ? String(summary) : (String(summary).match(/\d+ (added|removed|edited)/g) || ['Updated']).join(', ');
-      out.push({ at, text: text.slice(0, 200) });
-    } catch { /* unreadable snapshot: skip */ }
-  }
+  const out = (await historyFor(req.params.id, who, 40))
+    .filter(e => e.summary && !/no visible change/.test(e.summary))
+    .map(e => ({ at: e.at, text: (/^before restoring/.test(e.summary) ? 'An earlier version of the tree was brought back' : String(e.summary)).slice(0, 200) }));
   res.json(out.slice(0, 25));
 }));
 
