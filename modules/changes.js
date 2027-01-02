@@ -49,6 +49,10 @@ function merge(obj, key, op) {
   if (mine) obj[key] = op.set[key]; else delete obj[key];
   return true;
 }
+/** A person's details are text (pictures a list of ids): anything else would break every page that draws it. */
+const fits = (key, v) => v == null || key === 'links' || (key === 'coParent' ? Number.isFinite(Number(v))
+  : key === 'photos' ? Array.isArray(v) && v.every((x) => typeof x === 'string')
+    : typeof v === 'string' && v.length <= 5000);
 const list0 = (v) => (Array.isArray(v) ? v : []);
 
 /**
@@ -84,6 +88,7 @@ function applyOps(source, ops, who) {
     if (!plain(input) || depth > 20) throw refuse('bad changes', 400);
     const node = { ...input };
     for (const k of [...GUARDED, ...(writer ? ['mark'] : [])]) delete node[k];
+    if (!Object.entries(node).every(([k, v]) => fits(k, v))) throw refuse('bad changes', 400);
     node.serial = ++next;
     if (input.serial != null) ids[input.serial] = node.serial;
     if (input.links) node.links = list(input.links);
@@ -128,6 +133,7 @@ function applyOps(source, ops, who) {
       const unset = Array.isArray(op.unset) ? op.unset : [];
       const keys = [...Object.keys(set), ...unset];
       if (keys.some((k) => GUARDED.includes(k) || UNSAFE.includes(k) || (writer && k === 'mark'))) throw refuse('that cannot be changed');
+      if (!Object.entries(set).every(([k, v]) => fits(k, v))) throw refuse('bad changes', 400);
       if (writer && unset.includes('coParent')) throw refuse('removing needs an admin');
       for (const k of keys) if (!merge(p, k, { set, was: op.was })) conflict(i, 'field', { serial: real(op.serial), field: k });
       if (has(set, 'coParent')) checkParent(p);
