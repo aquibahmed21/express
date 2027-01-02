@@ -148,8 +148,10 @@ familyRouter.post('/families', auth.guard('root'), express.json({ limit: '10kb' 
   if (auth.familyList().length >= MAX_FAMILIES) return void res.status(409).json({ error: `family limit reached (${MAX_FAMILIES})` });
   // Name is enough: the id is made from it (or from `id` when given).
   const slug = (v) => String(v ?? '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
-  let fid = slug(id) || slug(name);
-  if (!id && fid) for (let i = 2; auth.hasFamily(fid); i++) fid = slug(name).slice(0, 60) + '-' + i;
+  if (!String(name ?? '').trim()) return void res.status(400).json({ error: 'name required' });
+  // a name in another script (Urdu, Hindi) leaves nothing to make an id from: use a plain one
+  let fid = slug(id) || slug(name) || (id ? '' : 'family');
+  if (!id && fid) for (let i = 2; auth.hasFamily(fid); i++) fid = (slug(name) || 'family').slice(0, 60) + '-' + i;
   await auth.addFamily(fid, name, String(adminPin ?? ''), adminLabel);
   await fs.mkdir(photosDir(fid), { recursive: true });
   if (!(await exists(jsonPath(fid)))) await atomicWrite(jsonPath(fid), '{}');
