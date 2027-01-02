@@ -256,7 +256,7 @@ const needsAnAdmin = (req, admins) => { if (req.auth.role !== 'root' && admins.l
 const adminOnlyRoot = (req, role) => { if (role === 'admin' && req.auth.role !== 'root') throw fail(403, 'only root can manage admins'); };
 
 const publicUser = u => ({ id: u.id, label: u.label, role: u.role, disabled: !!u.disabled, person: Number.isInteger(u.person) ? u.person : null });
-/** A writer is linked to one person in the tree (themselves); their own family follows from it. */
+/** A login may be linked to one person in the tree (themselves); a writer's own family follows from it. */
 const readPerson = (v) => (v === undefined || v === null || v === '' ? null : Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : undefined);
 
 router.get('/family/:id/users', guard('admin'), (req, res) => {
@@ -275,7 +275,6 @@ router.post('/family/:id/users', guard('admin'), ah(async (req, res) => {
   assertNameFree(req.params.id, String(label || role));
   const person = readPerson(req.body?.person);
   if (person === undefined) throw fail(400, 'person must be a serial number');
-  if (person !== null && role !== 'writer') throw fail(400, 'only a writer is linked to a person');
   const u = { id: crypto.randomBytes(3).toString('hex'), label: String(label || role).slice(0, 40), role, v: 1, ...(await hashPin(String(pin))) };
   if (person !== null) u.person = person;
   fam.users.push(u);
@@ -310,12 +309,11 @@ router.patch('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   {
     const p = readPerson(req.body.person);
     if (p === undefined) throw fail(400, 'person must be a serial number');
-    if (p !== null && (role ?? u.role) !== 'writer') throw fail(400, 'only a writer is linked to a person');
-    if ((u.person ?? null) !== p) u.v += 1;           // they sign in again and pick up the new family
+    if ((u.person ?? null) !== p && u.role === 'writer') u.v += 1;   // they sign in again and pick up the new family
     delete u.branch;
     if (p === null) delete u.person; else u.person = p;
   }
-  if (role !== undefined && role !== u.role) { u.role = role; if (role !== 'writer') { delete u.person; delete u.branch; } u.v += 1; }
+  if (role !== undefined && role !== u.role) { u.role = role; delete u.branch; u.v += 1; }
   if (h) { Object.assign(u, h); u.v += 1; }
   await save();
   res.json(publicUser(u));
