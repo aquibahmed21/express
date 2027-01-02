@@ -23,6 +23,7 @@ const crypto = require('crypto');
 const { promisify } = require('util');
 const { FAMILY_DIR, exists, atomicWrite } = require('./storage');
 const { isOwner } = require('./owner');
+const { ROLES, cleanGroup } = require('./features');
 
 const scrypt = promisify(crypto.scrypt);
 const AUTH_FILE = path.join(FAMILY_DIR, 'auth.json');
@@ -172,6 +173,19 @@ async function renameFamily(id, name) {
   db.families[id].name = n;
   await save();
 }
+/** The feature switches of a family (see features.js). */
+const accessOf = (id) => db?.families[id]?.access || {};
+
+/** Root writes the root layer; an admin writes the admin layer, which never covers admins. */
+async function setAccess(id, who, body) {
+  const fam = db.families[id];
+  const mine = who.role === 'root' ? 'root' : 'admin';
+  const roleOk = (r) => ROLES.includes(r) && (mine === 'root' || r !== 'admin');
+  const userOk = (uid) => fam.users.some(u => u.id === uid && roleOk(u.role));
+  fam.access = { ...fam.access, [mine]: { roles: cleanGroup(body?.roles, roleOk), users: cleanGroup(body?.users, userOk) } };
+  await save();
+}
+
 async function removeFamily(id) { delete db.families[id]; await save(); }
 
 // ---- routes ---------------------------------------------------------------------------------
@@ -326,8 +340,9 @@ router.delete('/family/:id/users/:uid', guard('admin'), ah(async (req, res) => {
   adminOnlyRoot(req, u.role);
   if (u.role === 'admin') needsAnAdmin(req, fam.users.filter(x => x.role === 'admin'));
   fam.users =  fam.users.filter(x => x !== u);
+  for (const layer of Object.values(fam.access || {})) delete layer.users?.[u.id];
   await save();
   res.json({ message: 'removed' });
 }));
 
-module.exports = { authRouter: router, initAuth, guard, readToken, RANK, hasFamily, familyList, addFamily, renameFamily, removeFamily, buildDb };
+module.exports = { authRouter: router, initAuth, guard, readToken, RANK, hasFamily, familyList, addFamily, renameFamily, removeFamily, accessOf, setAccess, buildDb };
